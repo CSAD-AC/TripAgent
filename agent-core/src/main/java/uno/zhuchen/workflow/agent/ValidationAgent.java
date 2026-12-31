@@ -5,8 +5,14 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import uno.zhuchen.agent.domain.dto.StreamChunk;
+import uno.zhuchen.workflow.evidence.FactConfidence;
+import uno.zhuchen.workflow.evidence.FactService;
+import uno.zhuchen.workflow.evidence.FactValidityStatus;
+import uno.zhuchen.workflow.run.entity.FactRecordEntity;
+import uno.zhuchen.workflow.run.GraphExecutionHook;
 import uno.zhuchen.agent.core.llm.ChatModel;
 import uno.zhuchen.agent.core.tool.ToolRegistry;
 import uno.zhuchen.workflow.state.BudgetPlan;
@@ -17,7 +23,9 @@ import uno.zhuchen.workflow.state.TripPlanningStateKeys;
 import uno.zhuchen.workflow.state.ValidationReport;
 import uno.zhuchen.workflow.util.JsonExtractor;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -91,11 +99,20 @@ public class ValidationAgent extends BaseAgent {
 
     private final ObjectMapper objectMapper;
     private final JsonExtractor jsonExtractor;
+    private final FactService factService;
 
-    public ValidationAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
-        super("ValidationAgent", chatModel, toolRegistry);
+    public ValidationAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper,
+                           GraphExecutionHook executionHook) {
+        this(chatModel, toolRegistry, objectMapper, executionHook, null);
+    }
+
+    @Autowired
+    public ValidationAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper,
+                           GraphExecutionHook executionHook, FactService factService) {
+        super("ValidationAgent", chatModel, toolRegistry, executionHook);
         this.objectMapper = objectMapper;
         this.jsonExtractor = new JsonExtractor(objectMapper);
+        this.factService = factService;
     }
 
     @Override
@@ -133,6 +150,7 @@ public class ValidationAgent extends BaseAgent {
                     "校验 JSON 解析失败, 终止流程", convId));
             throw new IllegalStateException("[traceId=" + traceId + "] [ValidationAgent] LLM 输出解析失败, 终止流程以防假阳性");
         }
+        report = applyUserEvidenceWarnings(report, state);
 
         log.info("[traceId={}] [ValidationAgent] 校验完成: passed={}, failures={}, warnings={}",
                 traceId, report.getPassed(), report.getFailures().size(), report.getWarnings().size());
@@ -141,7 +159,9 @@ public class ValidationAgent extends BaseAgent {
         Map<String, Object> validationData = objectMapper.convertValue(report, new TypeReference<Map<String, Object>>() {});
         emitEvent(StreamChunk.nodeData("validation", "validation", validationData, convId));
 
-        String nextNode = Boolean.TRUE.equals(report.getPassed())
+        // 校验结果随报告保留，用户明确删除的方案由用户决定如何调整。
+        boolean explicitRemoval = state.value(TripPlanningStateKeys.INPUT_ENTITY_REMOVAL_OUTPUTS).isPresent();
+        String nextNode = Boolean.TRUE.equals(report.getPassed()) || explicitRemoval
                 ? NextNode.REPORT.key() : NextNode.MANAGER.key();
         return Map.of(
                 TripPlanningStateKeys.VALIDATION_REPORT, report,
@@ -149,6 +169,65 @@ public class ValidationAgent extends BaseAgent {
                 TripPlanningStateKeys.OUTPUT_STATUS,
                 Boolean.TRUE.equals(report.getPassed()) ? "validation_passed" : "validation_failed"
         );
+    }
+
+    private ValidationReport applyUserEvidenceWarnings(ValidationReport report, OverAllState state) {
+        if (factService == null) {
+            return report;
+        }
+        String userId = state.value(TripPlanningStateKeys.INPUT_USER_ID)
+                .map(Object::toString).orElse(null);
+        if (userId == null || userId.isBlank()) {
+            return report;
+        }
+        try {
+            return applyEvidenceWarnings(
+                    report, factService.listFacts(userId, null, 100), LocalDateTime.now());
+        } catch (Exception e) {
+            log.warn("[ValidationAgent] 读取事实证据失败，不影响主校验: {}", e.getMessage());
+            return report;
+        }
+    }
+
+    static ValidationReport applyEvidenceWarnings(ValidationReport report,
+                                                  List<FactRecordEntity> facts,
+                                                  LocalDateTime now) {
+        if (report == null) {
+            return null;
+        }
+        List<String> warnings = report.getWarnings() == null
+                ? new ArrayList<>() : new ArrayList<>(report.getWarnings());
+        Map<String, FactRecordEntity> latestByKey = new LinkedHashMap<>();
+        if (facts != null) {
+            facts.stream()
+                    .filter(fact -> fact != null && fact.getLogicalKey() != null)
+                    .sorted((left, right) -> Integer.compare(
+                            right.getVersion() == null ? 0 : right.getVersion(),
+                            left.getVersion() == null ? 0 : left.getVersion()))
+                    .forEach(fact -> latestByKey.putIfAbsent(fact.getLogicalKey(), fact));
+        }
+        for (FactRecordEntity fact : latestByKey.values()) {
+            String status = FactService.effectiveStatus(fact, now);
+            if (FactValidityStatus.CONFLICTING.value().equals(status)) {
+                addWarning(warnings, "evidence:conflict:" + fact.getLogicalKey());
+            } else if (FactValidityStatus.STALE.value().equals(status)) {
+                addWarning(warnings, "evidence:stale:" + fact.getLogicalKey());
+            }
+            if (!FactConfidence.VERIFIED.value().equalsIgnoreCase(fact.getConfidence())) {
+                addWarning(warnings, "evidence:unverified:" + fact.getLogicalKey());
+            }
+        }
+        return ValidationReport.builder()
+                .passed(report.getPassed())
+                .failures(report.getFailures() == null ? List.of() : report.getFailures())
+                .warnings(warnings)
+                .build();
+    }
+
+    private static void addWarning(List<String> warnings, String warning) {
+        if (!warnings.contains(warning)) {
+            warnings.add(warning);
+        }
     }
 
     private String buildContext(OverAllState state, Constraints c, BudgetPlan budget, List<DayPlan> itinerary) {
@@ -182,6 +261,16 @@ public class ValidationAgent extends BaseAgent {
                     .ifPresent(raw -> sb.append("\n预算详情(原始):\n").append(raw).append("\n"));
         }
 
+        if (!entityRemovalOutput(state, "route").isEmpty()) {
+            findRoute(state).ifPresent(route -> {
+                sb.append("\n交通段数: ").append(route.getSegments().size()).append("\n");
+                for (var segment : route.getSegments()) {
+                    sb.append(String.format("  %s: %s → %s (%d元)%n",
+                            segment.getMode(), segment.getFrom(), segment.getTo(), segment.getCost()));
+                }
+            });
+        }
+
         if (itinerary != null && !itinerary.isEmpty()) {
             sb.append("\n每日行程:\n");
             for (DayPlan day : itinerary) {
@@ -192,6 +281,8 @@ public class ValidationAgent extends BaseAgent {
                     }
                 }
             }
+        } else if (!entityRemovalOutput(state, "itinerary").isEmpty()) {
+            sb.append("\n行程天数: 0\n");
         } else {
             state.value(TripPlanningStateKeys.WORKER_ITINERARY_RAW)
                     .ifPresent(raw -> sb.append("\n每日行程(原始):\n").append(raw).append("\n"));

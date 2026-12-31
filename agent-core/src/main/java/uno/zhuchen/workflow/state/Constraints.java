@@ -1,5 +1,6 @@
 package uno.zhuchen.workflow.state;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -80,6 +81,7 @@ public class Constraints {
     /**
      * 是否所有必填字段都已就绪
      */
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
     public boolean isComplete() {
         return missingRequiredFields().isEmpty();
     }

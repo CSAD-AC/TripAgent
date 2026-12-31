@@ -3,6 +3,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from http.cookiejar import CookieJar
 
 
 ENDPOINTS = {
@@ -10,6 +11,69 @@ ENDPOINTS = {
     "graph": "/api/chat/graph",
     "multi": "/api/chat/multi",
 }
+
+
+class AuthenticationError(RuntimeError):
+    pass
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class LiveSession:
+    def __init__(self, base_url, username, password, timeout_sec=30):
+        self.base_url = base_url.rstrip("/")
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(CookieJar()), _NoRedirects()
+        )
+        csrf_token = self._fetch_csrf(timeout_sec)
+        self._auth_json(
+            "/api/auth/login",
+            timeout_sec,
+            body={"username": username, "password": password},
+            csrf_token=csrf_token,
+        )
+        self.csrf_token = self._fetch_csrf(timeout_sec)
+
+    def open(self, request, timeout):
+        request.add_unredirected_header("X-XSRF-TOKEN", self.csrf_token)
+        return self.opener.open(request, timeout=timeout)
+
+    def _fetch_csrf(self, timeout_sec):
+        token = self._auth_json("/api/auth/csrf", timeout_sec).get("token")
+        if not isinstance(token, str) or not token:
+            raise AuthenticationError("GET /api/auth/csrf returned no CSRF token")
+        return token
+
+    def _auth_json(self, path, timeout_sec, body=None, csrf_token=None):
+        method = "GET" if body is None else "POST"
+        operation = f"{method} {path}"
+        try:
+            request = urllib.request.Request(
+                self.base_url + path,
+                method=method,
+                headers={"Accept": "application/json"},
+            )
+            if body is not None:
+                request.data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                request.add_header("Content-Type", "application/json")
+                request.add_unredirected_header("X-XSRF-TOKEN", csrf_token)
+            with self.opener.open(request, timeout=timeout_sec) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise AuthenticationError(f"{operation} failed (HTTP {exc.code})") from None
+        except (OSError, ValueError) as exc:
+            raise AuthenticationError(f"{operation} failed ({type(exc).__name__})") from None
+
+        if not isinstance(payload, dict) or payload.get("code") != 200:
+            raise AuthenticationError(f"{operation} returned an unsuccessful API result")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise AuthenticationError(f"{operation} returned invalid API data")
+        return data
 
 
 def iter_sse(lines, overall_timeout_sec=180):
@@ -45,7 +109,7 @@ def iter_sse(lines, overall_timeout_sec=180):
         yield payload
 
 
-def run_case(base_url, case, timeout_sec=180, connect_timeout_sec=None):
+def run_case(base_url, case, timeout_sec=180, connect_timeout_sec=None, session=None):
     conversation_id = None
     history_traces = []
 
@@ -57,6 +121,7 @@ def run_case(base_url, case, timeout_sec=180, connect_timeout_sec=None):
             conversation_id,
             timeout_sec,
             connect_timeout_sec,
+            session,
         )
         history_traces.append(history_trace)
         conversation_id = history_trace.get("conversationId") or conversation_id
@@ -71,12 +136,15 @@ def run_case(base_url, case, timeout_sec=180, connect_timeout_sec=None):
         conversation_id,
         timeout_sec,
         connect_timeout_sec,
+        session,
     )
     trace["historyTraces"] = history_traces
     return trace
 
 
-def _stream_once(base_url, case, message, conversation_id, timeout_sec, connect_timeout_sec):
+def _stream_once(
+    base_url, case, message, conversation_id, timeout_sec, connect_timeout_sec, session=None
+):
     endpoint = ENDPOINTS[case["mode"]]
     body = {
         "message": message,
@@ -99,15 +167,20 @@ def _stream_once(base_url, case, message, conversation_id, timeout_sec, connect_
     started = time.monotonic()
     socket_timeout = connect_timeout_sec if connect_timeout_sec and connect_timeout_sec > 0 \
         else max(timeout_sec + 5, 30)
+    open_request = session.open if session else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(request, timeout=socket_timeout) as response:
+        with open_request(request, timeout=socket_timeout) as response:
             for event in iter_sse(response, timeout_sec):
                 trace["events"].append(event)
                 if consume_event(trace, event):
                     break
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
-        trace["exception"] = f"HTTP {exc.code}: {detail[:500]}"
+        with exc:
+            if exc.code in (401, 403):
+                detail = "Chat request rejected by authentication or CSRF protection"
+            else:
+                detail = exc.read(500).decode("utf-8", "replace")
+            trace["exception"] = f"HTTP {exc.code}: {detail}"
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
         trace["exception"] = f"{type(exc).__name__}: {exc}"
     except (json.JSONDecodeError, ValueError) as exc:

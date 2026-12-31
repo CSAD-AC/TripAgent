@@ -81,41 +81,22 @@ public class TripPlanningGraphBuilder {
         this.reportAgent = reportAgent;
     }
 
-    /**
-     * 构建完整 SWV Graph(并行版)
-     *
-     * 拓扑:manager → parallel_group → {route, itinerary} → budget → validation → report
-     *
-     * @deprecated 由 {@link #build(GraphEventEmitter)} 替代;C1 修复后必须显式注入 emitter
-     */
+    /** @deprecated 使用 {@link #build(GraphEventEmitter)} 为 Graph 提供事件回调。 */
     @Deprecated
     public CompiledGraph build() throws GraphStateException {
-        return build(chunk -> { /* no-op emitter,emitEvent 调用会被丢弃 */ });
+        return build(chunk -> {});
     }
 
-    /**
-     * 构建 Graph 并把 emitter 注入到每个 Agent（C1 修复配套）.
-     * <p>每个 Agent 调用 setEmitter(emitter) 后,即使 Graph 框架在并行调度时切换线程,
-     * 每个 Agent 仍然持有指向同一 sink 的引用,事件不会丢失.
-     *
-     * @param emitter Graph 事件发射器(由 GraphStreamRunner 提供)
-     */
+    /** 构建 Graph，每个节点动作持有该 Graph 的 emitter。 */
     public CompiledGraph build(GraphEventEmitter emitter) throws GraphStateException {
-        // C1 修复: 在装配时显式注入 emitter,避免 ThreadLocal 在并行线程下的事件丢失
-        managerAgent.setEmitter(emitter);
-        routeAgent.setEmitter(emitter);
-        itineraryAgent.setEmitter(emitter);
-        budgetAgent.setEmitter(emitter);
-        validationAgent.setEmitter(emitter);
-        reportAgent.setEmitter(emitter);
         StateGraph graph = new StateGraph(KeyStrategyFactoryProvider.create())
-                .addNode("manager", node_async(managerAgent))
+                .addNode("manager", node_async(managerAgent.withEmitter(emitter)))
                 .addNode("parallel_group", node_async(state -> Map.of()))
-                .addNode("route", node_async(routeAgent))
-                .addNode("itinerary", node_async(itineraryAgent))
-                .addNode("budget", node_async(budgetAgent))
-                .addNode("validation", node_async(validationAgent))
-                .addNode("report", node_async(reportAgent));
+                .addNode("route", node_async(routeAgent.withEmitter(emitter)))
+                .addNode("itinerary", node_async(itineraryAgent.withEmitter(emitter)))
+                .addNode("budget", node_async(budgetAgent.withEmitter(emitter)))
+                .addNode("validation", node_async(validationAgent.withEmitter(emitter)))
+                .addNode("report", node_async(reportAgent.withEmitter(emitter)));
 
         // 入口
         graph.addEdge(START, "manager");

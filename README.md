@@ -7,7 +7,7 @@
 TravelPal 是一个基于大语言模型的 AI 旅游规划系统，具备三种运行模式：
 
 - **ReAct 模式**: 单 Agent 推理 + 工具调用，适用于快速查询（天气、路线、景点、12306 余票等）
-- **Graph 模式**: Supervisor-Worker-Validator 多 Agent 工作流，适用于复杂旅游规划（约束提取→路线→行程→预算→校验→报告）
+- **Graph 模式**: 可持久化、可增量重算、可分支比较的工作流，适用于复杂旅游规划（约束提取→路线→行程→预算→校验→报告）
 - **Multi-Agent 模式**: 主管调度子代理（SubAgent-as-Tool），适用于长尾/跨领域复杂任务（天气专家 + 知识检索 + 旅游规划外包 Graph）
 
 ## 技术栈
@@ -195,6 +195,18 @@ npm run dev
 4. **Validation** — 校验方案是否合理，失败则回退 Manager 重排（最多重试 2 次）
 5. **Report** — 生成最终旅行规划报告
 
+#### 可信执行与增量重算
+
+Graph 不再只是一次性跑完整条链路。每个业务节点完成后会生成不可变产物，运行、调用、事件和事实统一落库（V16）：
+
+1. **影响预览**：修改预算、偏好、锁定项或事实后，先确定性计算 `REUSE / RERUN / BLOCKED` 节点与原因，再确认执行。
+2. **节点复用与局部重算**：未受影响节点直接复用原产物，不触发模型或工具调用；复用节点发出 `node_reused`。
+3. **运行分支**：同一计划上可创建 `FORK` 比较分支，查看结构化 Diff，并将满意分支 promote 为新的 `PlanVersion`，不覆盖父版本。
+4. **事实证据生命周期**：高德/12306 结果记为实时事实，网页结果保持 `unknown`；事实按用户隔离并追加版本，动态度量有效期，Validation 生成确定性的 `stale / unverified / conflict` 警告。
+5. **失败 Trace 到回归**：导出的 Trace 会脱敏并携带起点产物/事实闭包；`agent-eval` 通过 test-scope Java CLI 重新执行生产 Graph 节点与边，缺 fixture、额外调用或未消费 fixture 均失败。
+
+前端以 **行程图** 作为用户主视图，展示每日活动、交通、预算、锁定、估算、证据与冲突；**执行图** 作为调试视图，支持控制流/数据依赖切换，并显示节点复用、重算和版本信息。
+
 ### Multi-Agent 模式（主管调度子代理）
 
 适用于长尾/跨领域复杂任务。在 UI 右上角切换到 **多Agent** 模式。
@@ -293,8 +305,19 @@ V15 为每个事件记录抽取候选、最终结果和真实状态：`UPDATED /
 | `/api/knowledge/reindex` | POST | 全量重建向量索引 |
 | `/api/knowledge/documents/stats` | GET | 知识库统计（文档数/分块数/状态分布） |
 | `/api/messages/{id}/like` | POST | 点赞消息并沉淀进知识库 |
+| `/api/graph/runs/{runId}/impact` | POST | 计算 Mutation 的节点级影响预览 |
+| `/api/graph/runs/{runId}/rerun` | POST | 消费预览并局部重算（SSE，要求 `Idempotency-Key`） |
+| `/api/graph/runs/{runId}/fork` | POST | 创建比较分支（SSE，要求 `Idempotency-Key`） |
+| `/api/graph/runs/{runId}` | GET | 查询运行、节点调用与产物状态 |
+| `/api/graph/runs/{runId}/events?afterSeq=` | GET | 按序号补发运行事件 |
+| `/api/graph/runs/{runId}/diff?against=` | GET | 比较两次运行的结构化差异 |
+| `/api/graph/runs/{runId}/promote` | POST | 将完成分支提升为新的当前计划版本 |
+| `/api/graph/runs/{runId}/export-eval` | POST | 导出脱敏回归用例与 fixture bundle |
+| `/api/plans/{planId}/versions` | GET | 查看计划版本历史 |
+| `/api/plans/{planId}/versions/{versionId}/trip-graph` | GET | 确定性投影用户行程图 |
+| `/api/facts?logicalKey=&limit=` | GET | 查询当前用户的事实与历史版本 |
 
-聊天请求体 `ChatRequest`：`message`（必填）、`conversationId`（可选 UUID）、`modelId`（可选，仅 ReAct 生效）、`superMode`（可选，仅 ReAct 生效）。
+聊天请求体 `ChatRequest`：`message`（必填）、`conversationId`（可选 UUID）、`planId`（可选，仅 Graph 生效，用于在已有计划上继续生成候选版本）、`modelId`（可选，仅 ReAct 生效）、`superMode`（可选，仅 ReAct 生效）。
 
 ### SSE 事件流
 
@@ -302,7 +325,7 @@ V15 为每个事件记录抽取候选、最终结果和真实状态：`UPDATED /
 
 | 事件 | 说明 |
 |------|------|
-| `session_init` | 会话初始化（下发 conversationId + traceId） |
+| `session_init` | 会话/运行初始化（下发 conversationId、traceId、runId、planId） |
 | `heartbeat` | 心跳（15s 间隔，防反向代理 idle timeout） |
 | `clarification_request` | 反问用户（携带 questionId / 预设选项） |
 | `error` | 不可恢复异常（含 traceId） |
@@ -313,6 +336,10 @@ V15 为每个事件记录抽取候选、最终结果和真实状态：`UPDATED /
 | `node_status` / `node_progress` / `node_data` / `node_error` | Graph 节点状态/进度/输出/异常 |
 | `graph_iteration` | Graph 回退迭代跟踪（Manager 回退决策时发射） |
 | `branch_taken` | Graph 条件边路由（passed / failed 等） |
+| `impact_preview` | 节点影响预览结果 |
+| `node_reused` / `artifact_saved` | 节点产物复用/持久化状态 |
+| `fact_status` / `evidence_warning` | 事实有效期状态与确定性证据警告 |
+| `run_forked` / `plan_version_created` | 分支与计划版本生命周期 |
 | `final` | 最终答案 |
 
 ## 示例

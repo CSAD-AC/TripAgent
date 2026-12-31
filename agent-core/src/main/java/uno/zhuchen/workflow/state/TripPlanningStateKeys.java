@@ -31,6 +31,21 @@ public final class TripPlanningStateKeys {
     /** Trace ID（用于日志链路追踪） */
     public static final String INPUT_TRACE_ID = "trace_id";
 
+    /** 持久化 GraphRun ID */
+    public static final String INPUT_RUN_ID = "run_id";
+
+    /** 已认证用户 ID */
+    public static final String INPUT_USER_ID = "user_id";
+
+    /** 预计算的可复用节点输出（agentName -> GraphReuseBinding） */
+    public static final String INPUT_REUSE_OUTPUTS = "reuse_outputs";
+
+    /** 用户通过结构化 Mutation 修改后的约束覆盖 */
+    public static final String INPUT_CONSTRAINTS_OVERRIDE = "constraints_override";
+
+    /** 应用实体删除后的节点输出（nodeId -> state updates） */
+    public static final String INPUT_ENTITY_REMOVAL_OUTPUTS = "entity_removal_outputs";
+
     /** 当前用户长期记忆摘要（提示词注入用，只读） */
     public static final String INPUT_USER_MEMORY = "user_memory";
 

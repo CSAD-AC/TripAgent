@@ -45,6 +45,11 @@ public final class KeyStrategyFactoryProvider {
             strategies.put(TripPlanningStateKeys.INPUT_CONVERSATION_ID, new ReplaceStrategy());
             strategies.put(TripPlanningStateKeys.INPUT_TRACE_ID, new ReplaceStrategy());
             strategies.put(TripPlanningStateKeys.INPUT_USER_MEMORY, new ReplaceStrategy());
+            strategies.put(TripPlanningStateKeys.INPUT_RUN_ID, new ReplaceStrategy());
+            strategies.put(TripPlanningStateKeys.INPUT_USER_ID, new ReplaceStrategy());
+            strategies.put(TripPlanningStateKeys.INPUT_REUSE_OUTPUTS, new ReplaceStrategy());
+            strategies.put(TripPlanningStateKeys.INPUT_CONSTRAINTS_OVERRIDE, new ReplaceStrategy());
+            strategies.put(TripPlanningStateKeys.INPUT_ENTITY_REMOVAL_OUTPUTS, new ReplaceStrategy());
 
             // CONSTRAINTS — 主管输出
             strategies.put(TripPlanningStateKeys.CONSTRAINTS, new ReplaceStrategy());

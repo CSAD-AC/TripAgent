@@ -9,9 +9,29 @@ import type {
   GraphTrace,
   ConversationDetail,
   ApiResult,
+  GraphImpactPreview,
+  GraphMutation,
+  GraphDiff,
+  NodeRunState,
 } from '../types'
 import { apiFetch } from '../lib/apiClient'
 import { isPureMemoryCommand } from '../lib/memory'
+
+function emptyGraphTrace(runId?: string, planId?: string): GraphTrace {
+  return {
+    currentNode: null,
+    completedNodes: [],
+    branches: [],
+    warnings: [],
+    runId,
+    planId,
+    nodeStatusMap: {},
+    nodeDataMap: {},
+    nodeProgressMap: {},
+    nodeRuns: {},
+    evidenceWarnings: [],
+  }
+}
 
 export function useChat() {
   const [messages, setMessages] = useState<Message[]>([])
@@ -85,6 +105,14 @@ export function useChat() {
         }
         if (event.traceId) {
           setTraceId(event.traceId)
+        }
+        if (event.runId || event.planId) {
+          setGraphTrace((prev) => ({
+            ...(prev || emptyGraphTrace()),
+            runId: event.runId || prev?.runId,
+            planId: event.planId || prev?.planId,
+            lastSeq: event.seq ?? prev?.lastSeq,
+          }))
         }
         break
       }
@@ -201,14 +229,34 @@ export function useChat() {
         setGraphTrace((prev) => {
           if (!prev) {
             return {
+              ...emptyGraphTrace(),
               currentNode: status === 'running' ? nodeName : null,
               completedNodes: status === 'done' ? [nodeName] : [],
-              branches: [],
-              warnings: [],
               nodeStatusMap: { [nodeName]: status },
+              nodeRuns: {
+                [nodeName]: {
+                  status: status === 'error' ? 'error' : status === 'running' ? 'running' : 'done',
+                },
+              },
+              lastSeq: event.seq,
             }
           }
           const nodeStatusMap = { ...(prev.nodeStatusMap || {}), [nodeName]: status }
+          const previousRun = prev.nodeRuns?.[nodeName]
+          const nodeRuns: Record<string, NodeRunState> = {
+            ...(prev.nodeRuns || {}),
+            [nodeName]: {
+              ...previousRun,
+              status:
+                status === 'error'
+                  ? 'error'
+                  : status === 'running'
+                    ? 'running'
+                    : previousRun?.status === 'reused'
+                      ? 'reused'
+                      : 'done',
+            },
+          }
           let completedNodes = prev.completedNodes
           if (status === 'done' && !completedNodes.includes(nodeName)) {
             completedNodes = [...completedNodes, nodeName]
@@ -218,6 +266,8 @@ export function useChat() {
             currentNode: status === 'running' ? nodeName : null,
             completedNodes,
             nodeStatusMap,
+            nodeRuns,
+            lastSeq: event.seq ?? prev.lastSeq,
           }
         })
         break
@@ -226,25 +276,30 @@ export function useChat() {
       // ── graph_topology: 存储拓扑数据 ──
       case 'graph_topology': {
         const topologyData = event.data as {
-          nodes: { id: string; label: string; type: string; description: string }[]
+          nodes: {
+            id: string
+            label: string
+            type: string
+            description: string
+            version?: string
+            cacheable?: boolean
+            reads?: string[]
+            writes?: string[]
+          }[]
           edges: { from: string; to: string; label: string; conditions: string[] }[]
           startNode: string
           endNode: string
         } | undefined
         if (topologyData) {
           setGraphTrace((prev) => ({
-            currentNode: prev?.currentNode || null,
-            completedNodes: prev?.completedNodes || [],
-            branches: prev?.branches || [],
-            warnings: prev?.warnings || [],
+            ...(prev || emptyGraphTrace()),
             topology: {
               nodes: topologyData.nodes || [],
               edges: topologyData.edges || [],
               startNode: topologyData.startNode || 'manager',
               endNode: topologyData.endNode || 'report',
             },
-            nodeStatusMap: prev?.nodeStatusMap || {},
-            nodeDataMap: prev?.nodeDataMap || {},
+            lastSeq: event.seq ?? prev?.lastSeq,
           }))
         }
         break
@@ -258,6 +313,7 @@ export function useChat() {
           const existing = prev.nodeDataMap || {}
           return {
             ...prev,
+            lastSeq: event.seq ?? prev.lastSeq,
             nodeDataMap: {
               ...existing,
               [nodeName]: {
@@ -278,13 +334,11 @@ export function useChat() {
         if (!nodeName) break
         setGraphTrace((prev) => {
           const base = prev || {
-            currentNode: null,
-            completedNodes: [],
-            branches: [],
-            warnings: [],
+            ...emptyGraphTrace(),
           }
           return {
             ...base,
+            lastSeq: event.seq ?? base.lastSeq,
             currentNode: null,
             nodeStatusMap: { ...(base.nodeStatusMap || {}), [nodeName]: 'error' },
             warnings: [
@@ -331,11 +385,9 @@ export function useChat() {
           }
           return {
             ...(prev || {
-              currentNode: null,
-              completedNodes: [],
-              branches: [],
-              warnings: [],
+              ...emptyGraphTrace(),
             }),
+            lastSeq: event.seq ?? prev?.lastSeq,
             nodeProgressMap: {
               ...existingMap,
               [nodeName]: nextList,
@@ -345,19 +397,93 @@ export function useChat() {
         break
       }
 
+      case 'node_reused': {
+        const nodeName = event.node || ''
+        if (!nodeName) break
+        setGraphTrace((prev) => {
+          const base = prev || emptyGraphTrace()
+          const completedNodes = base.completedNodes.includes(nodeName)
+            ? base.completedNodes
+            : [...base.completedNodes, nodeName]
+          return {
+            ...base,
+            lastSeq: event.seq ?? base.lastSeq,
+            nodeStatusMap: { ...(base.nodeStatusMap || {}), [nodeName]: 'done' },
+            nodeRuns: {
+              ...(base.nodeRuns || {}),
+              [nodeName]: {
+                status: 'reused',
+                artifactId: event.artifactId,
+                reusedFrom: event.artifactId,
+              },
+            },
+            completedNodes,
+          }
+        })
+        break
+      }
+
+      case 'artifact_saved': {
+        const nodeName = event.node || ''
+        if (!nodeName) break
+        setGraphTrace((prev) => {
+          const base = prev || emptyGraphTrace()
+          return {
+            ...base,
+            lastSeq: event.seq ?? base.lastSeq,
+            nodeRuns: {
+              ...(base.nodeRuns || {}),
+              [nodeName]: {
+                ...(base.nodeRuns?.[nodeName] || {}),
+                status: 'rerun',
+                artifactId: event.artifactId,
+                contentHash: event.contentHash,
+              },
+            },
+          }
+        })
+        break
+      }
+
+      case 'evidence_warning': {
+        const warning = [
+          event.node ? `[${event.node}]` : '',
+          String(event.data?.code || event.content || 'evidence_warning'),
+        ].filter(Boolean).join(' ')
+        setGraphTrace((prev) => {
+          const base = prev || emptyGraphTrace()
+          const evidenceWarnings = base.evidenceWarnings || []
+          if (evidenceWarnings.includes(warning)) return base
+          return {
+            ...base,
+            lastSeq: event.seq ?? base.lastSeq,
+            evidenceWarnings: [...evidenceWarnings, warning],
+            warnings: [...(base.warnings || []), warning],
+          }
+        })
+        break
+      }
+
+      case 'impact_preview': {
+        const impact = event.data as unknown as GraphImpactPreview | undefined
+        if (impact?.previewToken) {
+          setGraphTrace((prev) => ({
+            ...(prev || emptyGraphTrace()),
+            impact,
+            lastSeq: event.seq ?? prev?.lastSeq,
+          }))
+        }
+        break
+      }
+
       // ── graph_iteration: 更新迭代信息 ──
       case 'graph_iteration': {
         setGraphTrace((prev) => ({
-          currentNode: prev?.currentNode || null,
-          completedNodes: prev?.completedNodes || [],
-          branches: prev?.branches || [],
-          warnings: prev?.warnings || [],
-          topology: prev?.topology,
-          nodeStatusMap: prev?.nodeStatusMap || {},
-          nodeDataMap: prev?.nodeDataMap || {},
+          ...(prev || emptyGraphTrace()),
           iterationCount: event.iterationCount || 0,
           maxIterations: event.maxIterations || 3,
           iterationReason: event.content || '',
+          lastSeq: event.seq ?? prev?.lastSeq,
         }))
         break
       }
@@ -372,6 +498,7 @@ export function useChat() {
           if (!prev) return null
           return {
             ...prev,
+            lastSeq: event.seq ?? prev.lastSeq,
             branches: [...(prev.branches || []), { from, to, condition: event.condition }],
           }
         })
@@ -408,18 +535,99 @@ export function useChat() {
     }
   }
 
-  /**
-   * 发送消息(根据 apiMode 选择端点)
-   *
-   * @param content 消息内容
-   * @param apiMode 'react' = /api/chat/stream  (ReAct 工具调用)
-   *               'graph' = /api/chat/graph   (Graph 工作流)
-   *               'multi' = /api/chat/multi   (Multi-Agent 主管调度)
-   * @param conversationId 会话 ID(续聊时携带)
-   * @param modelId 模型业务 ID(GET /api/models 的 id 字段; null = 后端默认)
-   * @param superMode 超能模式(仅 react 模式生效; true = 轮次无限制, 默认关闭)
-   * @param onSessionInit 收到 session_init 时的回调
-   */
+  function resetStreaming(apiMode: ApiMode) {
+    iterationTextsRef.current = ['']
+    iterationToolCallsRef.current = [[]]
+    iterationRef.current = 1
+    setStreamContent('')
+    setStreamIterations([])
+    setCurrentToolCalls([])
+    setCurrentIteration(1)
+    setGraphTrace(apiMode === 'graph' ? emptyGraphTrace() : null)
+  }
+
+  async function consumeSse(
+    response: Response,
+    assistantId: string,
+    onSessionInit?: (id: string) => void,
+  ) {
+    if (!response.body) throw new Error('response.body is null')
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed || !trimmed.startsWith('data:')) continue
+        const data = trimmed.slice(5).trim()
+        if (data === '[DONE]') continue
+        try {
+          const event: SSEEvent = JSON.parse(data)
+          handleEvent(event, onSessionInit)
+        } catch {
+          // Ignore partial or malformed SSE payloads.
+        }
+      }
+      flushUI()
+    }
+
+    const finalTexts = [...iterationTextsRef.current]
+    const finalToolCalls = [...iterationToolCallsRef.current]
+    const finalIter = iterationRef.current
+    const finalIterations = buildIterations()
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.id === assistantId
+          ? {
+              ...msg,
+              content: finalTexts.join('\n\n'),
+              type: 'final' as const,
+              toolCalls: finalToolCalls.flat().length > 0 ? finalToolCalls.flat() : undefined,
+              iterationData: finalIterations.length > 0 ? finalIterations : undefined,
+              iterationCount: finalIter > 1 ? finalIter : undefined,
+            }
+          : msg
+      )
+    )
+  }
+
+  function markAssistantError(assistantId: string, err: unknown) {
+    const errorContent = `出错了：${err instanceof Error ? err.message : String(err)}`
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.id === assistantId
+          ? {
+              ...msg,
+              content: errorContent,
+              type: 'final' as const,
+              error: true,
+              traceId: traceId ?? undefined,
+            }
+          : msg
+      )
+    )
+  }
+
+  function finishStreaming(onComplete?: () => void) {
+    setIsLoading(false)
+    setStreamContent('')
+    setStreamIterations([])
+    setCurrentToolCalls([])
+    setCurrentIteration(1)
+    iterationTextsRef.current = ['']
+    iterationToolCallsRef.current = [[]]
+    currentAssistantIdRef.current = null
+    abortRef.current = null
+    onComplete?.()
+  }
+
+  /** 发送聊天消息（ReAct / Graph / Multi-Agent） */
   const sendMessage = useCallback(
     async (
       content: string,
@@ -428,7 +636,8 @@ export function useChat() {
       modelId?: string,
       superMode?: boolean,
       onSessionInit?: (id: string) => void,
-      onComplete?: () => void
+      onComplete?: () => void,
+      planId?: string,
     ) => {
       const memoryCommand = isPureMemoryCommand(content)
       const userMsg: Message = {
@@ -454,20 +663,7 @@ export function useChat() {
       setPendingClarification(null)  // 清空上一轮的反问
       currentAssistantIdRef.current = assistantId  // error 事件标记用
 
-      // 重置所有状态
-      iterationTextsRef.current = ['']
-      iterationToolCallsRef.current = [[]]
-      iterationRef.current = 1
-      setStreamContent('')
-      setStreamIterations([])
-      setCurrentToolCalls([])
-      setCurrentIteration(1)
-      // Graph 模式重置追踪;ReAct 模式清空
-      if (apiMode === 'graph') {
-        setGraphTrace({ currentNode: null, completedNodes: [], branches: [], warnings: [] })
-      } else {
-        setGraphTrace(null)
-      }
+      resetStreaming(apiMode)
 
       abortRef.current = new AbortController()
 
@@ -481,92 +677,140 @@ export function useChat() {
         const response = await apiFetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ conversationId, message: content, modelId, superMode: superMode || undefined }),
+          body: JSON.stringify({
+            conversationId,
+            message: content,
+            modelId,
+            superMode: superMode || undefined,
+            planId,
+          }),
           signal: abortRef.current.signal,
         })
 
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        if (!response.body) throw new Error('response.body is null')
-
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-
-          const text = decoder.decode(value, { stream: true })
-          const lines = text.split('\n')
-
-          for (const line of lines) {
-            const trimmed = line.trim()
-            if (!trimmed || !trimmed.startsWith('data:')) continue
-            const data = trimmed.slice(5).trim()
-            if (data === '[DONE]') break
-
-            try {
-              const event: SSEEvent = JSON.parse(data)
-              handleEvent(event, onSessionInit)
-            } catch {
-              // ignore parse errors
-            }
-          }
-
-          flushUI()
-        }
-
-        // 流结束,将完整数据写入消息
-        const finalTexts = [...iterationTextsRef.current]
-        const finalToolCalls = [...iterationToolCallsRef.current]
-        const finalIter = iterationRef.current
-        const finalIterations = buildIterations()
-
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantId
-              ? {
-                  ...msg,
-                  content: finalTexts.join('\n\n'),
-                  type: 'final' as const,
-                  toolCalls: finalToolCalls.flat().length > 0 ? finalToolCalls.flat() : undefined,
-                  iterationData: finalIterations.length > 0 ? finalIterations : undefined,
-                  iterationCount: finalIter > 1 ? finalIter : undefined,
-                }
-              : msg
-          )
-        )
+        await consumeSse(response, assistantId, onSessionInit)
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return
-        const errorContent = `出错了：${err instanceof Error ? err.message : String(err)}`
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantId
-              ? {
-                  ...msg,
-                  content: errorContent,
-                  type: 'final' as const,
-                  error: true,
-                  traceId: traceId ?? undefined,
-                }
-              : msg
-          )
-        )
+        markAssistantError(assistantId, err)
       } finally {
-        setIsLoading(false)
-        setStreamContent('')
-        setStreamIterations([])
-        setCurrentToolCalls([])
-        setCurrentIteration(1)
-        iterationTextsRef.current = ['']
-        iterationToolCallsRef.current = [[]]
-        currentAssistantIdRef.current = null
-        abortRef.current = null
-        // 流结束,后端已完成本轮落库;刷新对话列表使新对话/消息数出现在侧边栏
-        onComplete?.()
+        finishStreaming(onComplete)
       }
     },
     []
   )
+
+  const startRevisionStream = useCallback(
+    async (
+      mode: 'rerun' | 'fork',
+      runId: string,
+      previewToken: string,
+      onSessionInit?: (id: string) => void,
+      onComplete?: () => void,
+    ) => {
+      const prompt = mode === 'fork' ? '基于当前计划创建比较分支' : '应用修改并重新计算'
+      const userMsg: Message = {
+        id: `user-${Date.now()}`,
+        role: 'user',
+        content: prompt,
+        timestamp: Date.now(),
+      }
+      const assistantId = `assistant-${Date.now()}`
+      const assistantMsg: Message = {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        type: 'thinking',
+        timestamp: Date.now(),
+        apiMode: 'graph',
+      }
+      setMessages((prev) => [...prev, userMsg, assistantMsg])
+      setIsLoading(true)
+      setPendingClarification(null)
+      currentAssistantIdRef.current = assistantId
+      resetStreaming('graph')
+      abortRef.current = new AbortController()
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`
+      try {
+        const response = await apiFetch(`/api/graph/runs/${runId}/${mode}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Idempotency-Key': idempotencyKey,
+          },
+          body: JSON.stringify({ previewToken }),
+          signal: abortRef.current.signal,
+        })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        await consumeSse(response, assistantId, onSessionInit)
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return
+        markAssistantError(assistantId, err)
+      } finally {
+        finishStreaming(onComplete)
+      }
+    },
+    []
+  )
+
+  const previewMutation = useCallback(
+    async (runId: string, mutations: GraphMutation[]): Promise<GraphImpactPreview> => {
+      const response = await apiFetch(`/api/graph/runs/${runId}/impact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(mutations),
+      })
+      const body: ApiResult<GraphImpactPreview> = await response.json()
+      if (!response.ok || body.code !== 200 || !body.data) {
+        throw new Error(body.message || `HTTP ${response.status}`)
+      }
+      setGraphTrace((prev) => ({
+        ...(prev || emptyGraphTrace(runId)),
+        impact: body.data,
+      }))
+      return body.data
+    },
+    []
+  )
+
+  const rerun = useCallback(
+    (runId: string, previewToken: string, onSessionInit?: (id: string) => void, onComplete?: () => void) =>
+      startRevisionStream('rerun', runId, previewToken, onSessionInit, onComplete),
+    [startRevisionStream]
+  )
+
+  const fork = useCallback(
+    (runId: string, previewToken: string, onSessionInit?: (id: string) => void, onComplete?: () => void) =>
+      startRevisionStream('fork', runId, previewToken, onSessionInit, onComplete),
+    [startRevisionStream]
+  )
+
+  const loadRunEvents = useCallback(async (runId: string, afterSeq = 0): Promise<SSEEvent[]> => {
+    const response = await apiFetch(
+      `/api/graph/runs/${runId}/events?afterSeq=${encodeURIComponent(String(afterSeq))}`
+    )
+    const body: ApiResult<SSEEvent[]> = await response.json()
+    if (!response.ok || body.code !== 200) {
+      throw new Error(body.message || `HTTP ${response.status}`)
+    }
+    const events = Array.isArray(body.data) ? body.data : []
+    setGraphTrace(emptyGraphTrace(runId))
+    events.forEach((event) => handleEvent(event))
+    return events
+  }, [])
+
+  const loadRunDiff = useCallback(async (leftRunId: string, rightRunId: string): Promise<GraphDiff> => {
+    const response = await apiFetch(
+      `/api/graph/runs/${leftRunId}/diff?against=${encodeURIComponent(rightRunId)}`
+    )
+    const body: ApiResult<GraphDiff> = await response.json()
+    if (!response.ok || body.code !== 200 || !body.data) {
+      throw new Error(body.message || `HTTP ${response.status}`)
+    }
+    return body.data
+  }, [])
 
   /**
    * 提交反问答案(由 ClarificationCard 回调)
@@ -752,6 +996,11 @@ export function useChat() {
     pendingClarification,
     graphTrace,
     sendMessage,
+    previewMutation,
+    rerun,
+    fork,
+    loadRunEvents,
+    loadRunDiff,
     submitClarificationAnswer,
     stopStreaming,
     clearMessages,

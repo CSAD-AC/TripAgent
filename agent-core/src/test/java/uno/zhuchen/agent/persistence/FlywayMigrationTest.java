@@ -39,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code -DexcludedGroups=integration} 跑, 加了 tag 就会被排除, 等于没测.
  */
 @Testcontainers(disabledWithoutDocker = true)
-@DisplayName("agent-core Flyway 迁移: 在干净 MySQL 8.4 上从零跑通 V1~V15")
+@DisplayName("agent-core Flyway 迁移: 在干净 MySQL 8.4 上从零跑通 V1~V16")
 class FlywayMigrationTest {
 
     /** 与生产同版本镜像: mysql:8.4 */
@@ -176,15 +176,15 @@ class FlywayMigrationTest {
     // ==================== 测试 ====================
 
     @Test
-    @DisplayName("空库执行 migrate: V1~V15 全部执行且无异常")
+    @DisplayName("空库执行 migrate: V1~V16 全部执行且无异常")
     void migrate_cleanDatabase_appliesAllMigrations() throws Exception {
         assertNotNull(firstMigrate, "migrate 应已执行");
 
         assertAll(
                 () -> assertTrue(firstMigrate.success, "migrate 结果应为 success"),
-                () -> assertEquals(15, firstMigrate.migrationsExecuted,
-                        "应恰好执行 15 个版本化迁移(V1~V15)"),
-                () -> assertEquals(List.of("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"),
+                () -> assertEquals(16, firstMigrate.migrationsExecuted,
+                        "应恰好执行 16 个版本化迁移(V1~V16)"),
+                () -> assertEquals(List.of("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"),
                         appliedVersions(),
                         "flyway_schema_history 中 success=1 的版本应恰好是 V1..V15")
         );
@@ -231,6 +231,16 @@ class FlywayMigrationTest {
                 () -> assertTrue(tableExists("memory_block_revision"), "memory_block_revision 表应存在"),
                 () -> assertTrue(tableExists("memory_consolidation_watermark"),
                         "memory_consolidation_watermark 表应存在"),
+                () -> assertTrue(tableExists("trip_plan"), "trip_plan 表应存在"),
+                () -> assertTrue(tableExists("plan_version"), "plan_version 表应存在"),
+                () -> assertTrue(tableExists("graph_run"), "graph_run 表应存在"),
+                () -> assertTrue(tableExists("graph_impact_preview"), "graph_impact_preview 表应存在"),
+                () -> assertTrue(tableExists("graph_node_invocation"), "graph_node_invocation 表应存在"),
+                () -> assertTrue(tableExists("graph_node_attempt"), "graph_node_attempt 表应存在"),
+                () -> assertTrue(tableExists("graph_node_call"), "graph_node_call 表应存在"),
+                () -> assertTrue(tableExists("graph_artifact"), "graph_artifact 表应存在"),
+                () -> assertTrue(tableExists("graph_event"), "graph_event 表应存在"),
+                () -> assertTrue(tableExists("fact_record"), "fact_record 表应存在"),
                 () -> assertFalse(tableExists("user_memory"), "旧 user_memory 表应被删除"),
                 () -> assertFalse(tableExists("memory_item"), "旧 memory_item 表应被删除"),
                 () -> assertFalse(tableExists("memory_ingest_event"), "旧 memory_ingest_event 表应被删除"),
@@ -287,7 +297,7 @@ class FlywayMigrationTest {
         assertAll(
                 () -> assertEquals(0, second.migrationsExecuted,
                         "第二次 migrate 不应执行任何迁移(幂等)"),
-                () -> assertEquals(15, applied.length, "flyway info 应显示 15 个已应用迁移"),
+                () -> assertEquals(16, applied.length, "flyway info 应显示 16 个已应用迁移"),
                 () -> assertEquals(0, flyway.info().pending().length, "不应残留 pending 迁移"),
                 () -> assertEquals(before, after, "重复迁移不应改变已应用版本集合")
         );

@@ -13,14 +13,20 @@ import uno.zhuchen.agent.domain.dto.StreamChunk;
 import uno.zhuchen.agent.core.llm.ChatModel;
 import uno.zhuchen.agent.core.tool.AskUserTool;
 import uno.zhuchen.agent.core.tool.ToolRegistry;
+import uno.zhuchen.workflow.run.GraphExecutionHook;
+import uno.zhuchen.workflow.run.model.GraphReuseBinding;
+import uno.zhuchen.workflow.evidence.GraphToolContext;
 import uno.zhuchen.workflow.state.BudgetPlan;
 import uno.zhuchen.workflow.state.Constraints;
 import uno.zhuchen.workflow.state.DayPlan;
 import uno.zhuchen.workflow.state.RouteResult;
 import uno.zhuchen.workflow.state.TripPlanningStateKeys;
 import uno.zhuchen.workflow.state.ValidationReport;
+import uno.zhuchen.workflow.util.GraphEventEmitter;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -53,6 +59,9 @@ public abstract class BaseAgent implements NodeAction {
 
     /** Agent 名称（用于日志和 Graph 节点 ID） */
     protected final String agentName;
+
+    /** Graph 运行持久化钩子；独立单元测试未接入运行存储时仍可安全执行 */
+    protected final GraphExecutionHook executionHook;
 
     // ============ M10: LLM 调用超时控制 ============
 
@@ -87,37 +96,46 @@ public abstract class BaseAgent implements NodeAction {
     /** ManagerAgent 首次模式 (askUser 追问) 最大轮次。 */
     protected static final int LLM_MAX_MANAGER_FIRST_ROUNDS = 3;
 
-    // ============ Graph 流事件发射器(C1 修复: 实例引用替代 ThreadLocal) ============
+    private static final ThreadLocal<GraphEventEmitter> CURRENT_EMITTER = new ThreadLocal<>();
 
-    /**
-     * 实例级 emitter 引用 — 由 GraphStreamRunner 在 build Graph 前通过 setEmitter() 注入.
-     * <p>不再使用 ThreadLocal,避免并行节点(route + itinerary)线程切换时事件丢失.
-     * <p>该 emitter 必须是按 conversationId 路由的共享实例，不能在每次请求中绑定到单个 sink。
-     */
-    private uno.zhuchen.workflow.util.GraphEventEmitter emitter;
-
-    /**
-     * 注入 Graph 事件发射器(由 TripPlanningGraphBuilder.build(emitter) 在装配时调用).
-     * <p>对每个节点独立调用,确保即使 Graph 框架使用线程池调度,各 Agent 的 emitter
-     * 引用都指向同一个 sink,从而并行节点的事件能正确汇聚.
-     */
-    public void setEmitter(uno.zhuchen.workflow.util.GraphEventEmitter emitter) {
-        this.emitter = emitter;
+    /** 将当前 Graph 的 emitter 绑定到节点动作，由实际执行该节点的线程在调用期间使用。 */
+    public final NodeAction withEmitter(GraphEventEmitter emitter) {
+        return state -> {
+            GraphEventEmitter previous = CURRENT_EMITTER.get();
+            CURRENT_EMITTER.set(emitter);
+            try {
+                return apply(state);
+            } finally {
+                if (previous == null) {
+                    CURRENT_EMITTER.remove();
+                } else {
+                    CURRENT_EMITTER.set(previous);
+                }
+            }
+        };
     }
 
     /**
      * 发射 Graph 流事件 — 子类可通过此方法发送 node_data / node_progress 等事件
      */
     protected void emitEvent(StreamChunk event) {
+        GraphEventEmitter emitter = CURRENT_EMITTER.get();
         if (emitter != null) {
             emitter.emit(event);
         }
     }
 
     protected BaseAgent(String agentName, ChatModel chatModel, ToolRegistry toolRegistry) {
+        this(agentName, chatModel, toolRegistry, new GraphExecutionHook(null, null, null));
+    }
+
+    protected BaseAgent(String agentName, ChatModel chatModel, ToolRegistry toolRegistry,
+                        GraphExecutionHook executionHook) {
         this.agentName = agentName;
         this.chatModel = chatModel;
         this.toolRegistry = toolRegistry;
+        this.executionHook = executionHook == null
+                ? new GraphExecutionHook(null, null, null) : executionHook;
     }
 
     /**
@@ -138,18 +156,41 @@ public abstract class BaseAgent implements NodeAction {
                 .map(Object::toString).orElse("");
         String conversationId = state.value(TripPlanningStateKeys.INPUT_CONVERSATION_ID)
                 .map(Object::toString).orElse("unknown");
+        GraphExecutionHook.InvocationHandle handle = null;
         try {
             log.debug("[traceId={}] [{}] apply() 入口, conversationId={}, iterationCount={}",
                     traceId, agentName, conversationId,
                     state.value(TripPlanningStateKeys.CONTROL_ITERATION_COUNT).orElse(0));
 
-            Map<String, Object> result = doExecute(state);
+            Object configuredReuse = state.value(TripPlanningStateKeys.INPUT_REUSE_OUTPUTS)
+                    .orElse(null);
+            if (configuredReuse instanceof Map<?, ?> reuseMap) {
+                Object bindingValue = reuseMap.get(agentName);
+                if (bindingValue instanceof GraphReuseBinding binding) {
+                    log.info("[traceId={}] [{}] 复用既有节点产物: artifactId={}, conversationId={}",
+                            traceId, agentName, binding.artifactId(), conversationId);
+                    return new HashMap<>(binding.output());
+                }
+            }
+
+            handle = executionHook.begin(state, agentName, traceId);
+            String userId = state.value(TripPlanningStateKeys.INPUT_USER_ID)
+                    .map(Object::toString).orElse(null);
+            String runId = state.value(TripPlanningStateKeys.INPUT_RUN_ID)
+                    .map(Object::toString).orElse(null);
+            Map<String, Object> result;
+            try (GraphToolContext.Scope ignored =
+                         GraphToolContext.open(userId, runId, agentName)) {
+                result = doExecute(state);
+            }
             long duration = System.currentTimeMillis() - start;
+            executionHook.finish(handle, true, duration, null, null);
             log.debug("[traceId={}] [{}] doExecute 完成, 耗时 {}ms, 输出 keys={}",
                     traceId, agentName, duration, result.keySet());
             return result;
         } catch (Exception e) {
             long duration = System.currentTimeMillis() - start;
+            executionHook.finish(handle, false, duration, e.getClass().getSimpleName(), e.getMessage());
             log.error("[traceId={}] [{}] doExecute 失败, 耗时 {}ms, error={}",
                     traceId, agentName, duration, e.getMessage(), e);
             throw e;
@@ -163,6 +204,15 @@ public abstract class BaseAgent implements NodeAction {
      * @return state 增量（被 KeyStrategy 合并）
      */
     protected abstract Map<String, Object> doExecute(OverAllState state) throws Exception;
+
+    @SuppressWarnings("unchecked")
+    protected Map<String, Object> entityRemovalOutput(OverAllState state, String nodeId) {
+        Object value = state.value(TripPlanningStateKeys.INPUT_ENTITY_REMOVAL_OUTPUTS).orElse(null);
+        if (value instanceof Map<?, ?> outputs && outputs.get(nodeId) instanceof Map<?, ?> output) {
+            return (Map<String, Object>) output;
+        }
+        return Map.of();
+    }
 
     /**
      * 便捷 LLM 调用 — 适配器方法
@@ -201,27 +251,90 @@ public abstract class BaseAgent implements NodeAction {
                                              org.springframework.ai.tool.ToolCallback[] tools) {
         java.util.concurrent.TimeoutException lastTimeout = null;
         for (int attempt = 0; attempt <= LLM_MAX_RETRIES; attempt++) {
+            GraphToolContext.Context toolContext = GraphToolContext.current();
             java.util.concurrent.Future<AssistantMessage> future =
-                    LLM_TIMEOUT_POOL.submit(() -> chatModel.call(messages, tools));
+                    LLM_TIMEOUT_POOL.submit(() -> {
+                        try (GraphToolContext.Scope ignored =
+                                     GraphToolContext.restore(toolContext)) {
+                            return chatModel.call(messages, tools);
+                        }
+                    });
+            long callStart = System.currentTimeMillis();
             try {
-                return future.get(LLM_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+                AssistantMessage response =
+                        future.get(LLM_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+                Map<String, Object> traceMetadata = new LinkedHashMap<>();
+                if (response.getMetadata() != null) {
+                    traceMetadata.putAll(response.getMetadata());
+                }
+                if (response.hasToolCalls()) {
+                    traceMetadata.put("toolCalls", response.getToolCalls().stream()
+                            .map(call -> {
+                                Map<String, Object> item = new LinkedHashMap<>();
+                                item.put("id", call.id());
+                                item.put("type", call.type());
+                                item.put("name", call.name());
+                                item.put("arguments", call.arguments());
+                                return item;
+                            }).toList());
+                }
+                executionHook.recordModelCall(
+                        chatModel.getClass().getSimpleName(),
+                        Map.of("messageCount", messages.size(), "toolCount", tools.length),
+                        response.getText(),
+                        "SUCCESS",
+                        System.currentTimeMillis() - callStart,
+                        traceMetadata,
+                        null
+                );
+                return response;
             } catch (java.util.concurrent.TimeoutException te) {
                 lastTimeout = te;
                 future.cancel(true);
+                executionHook.recordModelCall(
+                        chatModel.getClass().getSimpleName(),
+                        Map.of("messageCount", messages.size(), "toolCount", tools.length),
+                        null,
+                        "TIMEOUT",
+                        System.currentTimeMillis() - callStart,
+                        null,
+                        "TimeoutException"
+                );
                 log.warn("[traceId={}] [{}] LLM 调用超时 ({}ms), attempt={}/{}",
                         traceId, agentName, LLM_TIMEOUT_MS, attempt + 1, LLM_MAX_RETRIES + 1);
             } catch (java.util.concurrent.ExecutionException ee) {
                 // 拆包原始异常,如果是瞬时可重试错误(IOException/ConnectException)继续重试,否则抛出
                 Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                executionHook.recordModelCall(
+                        chatModel.getClass().getSimpleName(),
+                        Map.of("messageCount", messages.size(), "toolCount", tools.length),
+                        null,
+                        "ERROR",
+                        System.currentTimeMillis() - callStart,
+                        null,
+                        cause.getClass().getSimpleName()
+                );
                 if (attempt < LLM_MAX_RETRIES && isTransientError(cause)) {
                     log.warn("[traceId={}] [{}] LLM 调用瞬时异常 ({}), 重试 attempt={}",
                             traceId, agentName, cause.getMessage(), attempt + 1);
                     continue;
                 }
+                if (cause instanceof Error error) {
+                    throw error;
+                }
                 if (cause instanceof RuntimeException re) throw re;
                 throw new RuntimeException(cause);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
+                executionHook.recordModelCall(
+                        chatModel.getClass().getSimpleName(),
+                        Map.of("messageCount", messages.size(), "toolCount", tools.length),
+                        null,
+                        "INTERRUPTED",
+                        System.currentTimeMillis() - callStart,
+                        null,
+                        "InterruptedException"
+                );
                 throw new RuntimeException("LLM 调用被中断", ie);
             }
         }
@@ -291,13 +404,15 @@ public abstract class BaseAgent implements NodeAction {
                 emitEvent(StreamChunk.nodeProgress(agentName, "tool_call",
                         tc.name() + "(" + truncate(tc.arguments(), 60) + ")", convId));
 
+                long toolStart = System.currentTimeMillis();
                 try {
                     if ("askUser".equals(tc.name())) {
                         AskUserTool.setContext(convId, traceId);
                     }
-                    long t0 = System.currentTimeMillis();
                     String result = tool.call(tc.arguments());
-                    long elapsed = System.currentTimeMillis() - t0;
+                    long elapsed = System.currentTimeMillis() - toolStart;
+                    executionHook.recordToolCall(
+                            tc.name(), tc.arguments(), result, "SUCCESS", elapsed, null);
                     log.debug("[traceId={}] [{}] 工具 {} 返回 ({}ms): {}",
                             traceId, agentName, tc.name(), elapsed, truncate(result, 120));
 
@@ -309,6 +424,11 @@ public abstract class BaseAgent implements NodeAction {
                                     tc.id(), tc.name(), result)))
                             .build());
                 } catch (Exception e) {
+                    executionHook.recordToolCall(
+                            tc.name(), tc.arguments(), null, "ERROR",
+                            System.currentTimeMillis() - toolStart,
+                            e.getClass().getSimpleName()
+                    );
                     log.warn("[traceId={}] [{}] 工具 {} 异常 ({}): {}",
                             traceId, agentName, tc.name(),
                             e.getClass().getSimpleName(), e.getMessage());

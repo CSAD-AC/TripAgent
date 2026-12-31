@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uno.zhuchen.agent.domain.dto.StreamChunk;
+import uno.zhuchen.workflow.run.GraphExecutionHook;
 import uno.zhuchen.agent.core.llm.ChatModel;
 import uno.zhuchen.agent.core.tool.ToolRegistry;
 import uno.zhuchen.workflow.state.BudgetPlan;
@@ -91,8 +92,9 @@ public class BudgetAgent extends BaseAgent {
     private final ObjectMapper objectMapper;
     private final JsonExtractor jsonExtractor;
 
-    public BudgetAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
-        super("BudgetAgent", chatModel, toolRegistry);
+    public BudgetAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper,
+                       GraphExecutionHook executionHook) {
+        super("BudgetAgent", chatModel, toolRegistry, executionHook);
         this.objectMapper = objectMapper;
         this.jsonExtractor = new JsonExtractor(objectMapper);
     }
@@ -181,6 +183,8 @@ public class BudgetAgent extends BaseAgent {
                         seg.getCost(), seg.getDurationMin()));
             }
             sb.append(String.format("  总费用: %d元, 总时长: %d分%n", r.getTotalCost(), r.getTotalDurationMin()));
+        } else if (!entityRemovalOutput(state, "route").isEmpty()) {
+            sb.append("\n交通段: 0，已列交通费用: 0 元\n");
         } else {
             // 兜底：使用原始 LLM 输出文本
             state.value(TripPlanningStateKeys.WORKER_ROUTE_RAW)
@@ -199,6 +203,8 @@ public class BudgetAgent extends BaseAgent {
                     }
                 }
             }
+        } else if (!entityRemovalOutput(state, "itinerary").isEmpty()) {
+            sb.append("\n行程天数: 0\n");
         } else {
             // 兜底：使用原始 LLM 输出文本
             state.value(TripPlanningStateKeys.WORKER_ITINERARY_RAW)

@@ -19,6 +19,9 @@ import java.util.List;
 @Builder
 public class DayPlan {
 
+    /** 服务端分配的稳定日实体 ID */
+    private String dayId;
+
     /** 第几天（从 1 开始） */
     private Integer dayIndex;
 
@@ -47,6 +50,9 @@ public class DayPlan {
     @Builder
     public static class PoiActivity {
 
+        /** 服务端分配的稳定活动实体 ID，局部重算与 Diff 均以它为准 */
+        private String activityId;
+
         /** 景点/活动名称 */
         private String name;
 
@@ -61,5 +67,20 @@ public class DayPlan {
 
         /** 备注（如 "需提前预约", "周一闭馆"） */
         private String note;
+
+        /** 用户锁定后重算必须保留 */
+        private Boolean locked;
+
+        /** model / user / reused */
+        private String origin;
+
+        public PoiActivity(String name, String type, Integer durationMin,
+                           Integer cost, String note) {
+            this.name = name;
+            this.type = type;
+            this.durationMin = durationMin;
+            this.cost = cost;
+            this.note = note;
+        }
     }
 }

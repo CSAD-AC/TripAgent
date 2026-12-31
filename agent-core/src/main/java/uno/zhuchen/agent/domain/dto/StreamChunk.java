@@ -59,6 +59,18 @@ public class StreamChunk {
     /** 节点输出数据 — 携带结构化 payload（route/budget/constraints 等） */
     public static final String TYPE_NODE_DATA = "node_data";
 
+    /** 节点产物被复用，未重新调用模型或工具 */
+    public static final String TYPE_NODE_REUSED = "node_reused";
+
+    /** 节点产物已持久化 */
+    public static final String TYPE_ARTIFACT_SAVED = "artifact_saved";
+
+    /** 事实证据状态变化 */
+    public static final String TYPE_FACT_STATUS = "fact_status";
+
+    /** 校验发现证据问题 */
+    public static final String TYPE_EVIDENCE_WARNING = "evidence_warning";
+
     /** 迭代跟踪 — Manager 回退决策时发射，前端显示 "第 X 轮重试" */
     public static final String TYPE_GRAPH_ITERATION = "graph_iteration";
 
@@ -132,6 +144,24 @@ public class StreamChunk {
 
     /** 链路追踪 ID（trace_id 优化 #8）— session_init 事件携带，前端用于错误反馈 */
     private String traceId;
+
+    /** Graph 运行 ID，供断线补发、影响预览和分支比较关联 */
+    private String runId;
+
+    /** Graph 关联的旅行计划 ID */
+    private String planId;
+
+    /** 单次运行内持久化事件序号 */
+    private Long seq;
+
+    /** 节点产物 ID */
+    private String artifactId;
+
+    /** 节点产物内容哈希 */
+    private String contentHash;
+
+    /** 是否为复用节点 */
+    private Boolean reused;
 
     public static StreamChunk thinking(String content, String conversationId) {
         return StreamChunk.builder()
@@ -242,6 +272,17 @@ public class StreamChunk {
                 .type(TYPE_SESSION_INIT)
                 .conversationId(conversationId)
                 .traceId(traceId)
+                .build();
+    }
+
+    public static StreamChunk sessionInit(String conversationId, String traceId,
+                                          String runId, String planId) {
+        return StreamChunk.builder()
+                .type(TYPE_SESSION_INIT)
+                .conversationId(conversationId)
+                .traceId(traceId)
+                .runId(runId)
+                .planId(planId)
                 .build();
     }
 
@@ -399,6 +440,38 @@ public class StreamChunk {
                 .type(TYPE_NODE_DATA)
                 .node(node)
                 .dataType(dataType)
+                .data(data)
+                .conversationId(conversationId)
+                .build();
+    }
+
+    public static StreamChunk nodeReused(String node, String artifactId, String conversationId) {
+        Map<String, Object> data = new java.util.LinkedHashMap<>();
+        data.put("artifactId", artifactId);
+        data.put("reused", true);
+        return StreamChunk.builder()
+                .type(TYPE_NODE_REUSED)
+                .node(node)
+                .content("复用节点产物: " + node)
+                .artifactId(artifactId)
+                .reused(true)
+                .data(data)
+                .conversationId(conversationId)
+                .build();
+    }
+
+    public static StreamChunk artifactSaved(String node, String artifactId, String contentHash,
+                                            String conversationId) {
+        Map<String, Object> data = new java.util.LinkedHashMap<>();
+        data.put("artifactId", artifactId);
+        data.put("contentHash", contentHash);
+        return StreamChunk.builder()
+                .type(TYPE_ARTIFACT_SAVED)
+                .node(node)
+                .content("节点产物已保存: " + node)
+                .artifactId(artifactId)
+                .contentHash(contentHash)
+                .reused(false)
                 .data(data)
                 .conversationId(conversationId)
                 .build();

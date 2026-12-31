@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uno.zhuchen.agent.domain.dto.StreamChunk;
+import uno.zhuchen.workflow.run.GraphExecutionHook;
 import uno.zhuchen.agent.core.llm.ChatModel;
 import uno.zhuchen.agent.core.tool.ToolRegistry;
 import uno.zhuchen.workflow.state.BudgetPlan;
@@ -60,8 +61,9 @@ public class ReportAgent extends BaseAgent {
 
     private final ObjectMapper objectMapper;
 
-    public ReportAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
-        super("ReportAgent", chatModel, toolRegistry);
+    public ReportAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper,
+                       GraphExecutionHook executionHook) {
+        super("ReportAgent", chatModel, toolRegistry, executionHook);
         this.objectMapper = objectMapper;
     }
 
@@ -131,6 +133,8 @@ public class ReportAgent extends BaseAgent {
                 sb.append(String.format("%s: %s → %s (%d元)%n",
                         seg.getMode(), seg.getFrom(), seg.getTo(), seg.getCost()));
             }
+        } else if (!entityRemovalOutput(state, "route").isEmpty()) {
+            sb.append("\n=== 路线方案 ===\n当前方案没有交通段。\n");
         } else {
             state.value(TripPlanningStateKeys.WORKER_ROUTE_RAW)
                     .ifPresent(raw -> sb.append("\n=== 路线方案(原始) ===\n").append(raw).append("\n"));
@@ -148,6 +152,8 @@ public class ReportAgent extends BaseAgent {
                     }
                 }
             }
+        } else if (!entityRemovalOutput(state, "itinerary").isEmpty()) {
+            sb.append("\n=== 每日行程 ===\n当前方案没有行程安排。\n");
         } else {
             state.value(TripPlanningStateKeys.WORKER_ITINERARY_RAW)
                     .ifPresent(raw -> sb.append("\n=== 每日行程(原始) ===\n").append(raw).append("\n"));

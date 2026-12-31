@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uno.zhuchen.agent.domain.dto.StreamChunk;
+import uno.zhuchen.workflow.run.GraphExecutionHook;
 import uno.zhuchen.agent.core.llm.ChatModel;
 import uno.zhuchen.agent.core.tool.ToolRegistry;
 import uno.zhuchen.workflow.state.Constraints;
@@ -96,14 +97,20 @@ public class RouteAgent extends BaseAgent {
     private final ObjectMapper objectMapper;
     private final JsonExtractor jsonExtractor;
 
-    public RouteAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
-        super("RouteAgent", chatModel, toolRegistry);
+    public RouteAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper,
+                      GraphExecutionHook executionHook) {
+        super("RouteAgent", chatModel, toolRegistry, executionHook);
         this.objectMapper = objectMapper;
         this.jsonExtractor = new JsonExtractor(objectMapper);
     }
 
     @Override
     protected Map<String, Object> doExecute(OverAllState state) {
+        Map<String, Object> edited = entityRemovalOutput(state, "route");
+        if (!edited.isEmpty()) {
+            emitRouteData(state, (RouteResult) edited.get(TripPlanningStateKeys.WORKER_ROUTE));
+            return edited;
+        }
         String traceId = state.value(TripPlanningStateKeys.INPUT_TRACE_ID)
                 .map(Object::toString).orElse("");
         Constraints constraints = findConstraints(state).orElse(null);
@@ -154,16 +161,18 @@ public class RouteAgent extends BaseAgent {
         log.info("[traceId={}] [RouteAgent] 路线规划完成: {} 段, 总费用={}, 总时长={}分",
                 traceId, route.getSegments().size(), route.getTotalCost(), route.getTotalDurationMin());
 
-        // 发射 route 数据事件
-        Map<String, Object> routeData = objectMapper.convertValue(route, new TypeReference<Map<String, Object>>() {});
-        String routeConvId = state.value(TripPlanningStateKeys.INPUT_CONVERSATION_ID)
-                .map(Object::toString).orElse("unknown");
-        emitEvent(StreamChunk.nodeData("route", "route", routeData, routeConvId));
-
+        emitRouteData(state, route);
         result.put(TripPlanningStateKeys.WORKER_ROUTE, route);
         result.put(TripPlanningStateKeys.CONTROL_NEXT_NODE, NextNode.ITINERARY.key());
         result.put(TripPlanningStateKeys.OUTPUT_STATUS, "route_done");
         return result;
+    }
+
+    private void emitRouteData(OverAllState state, RouteResult route) {
+        Map<String, Object> routeData = objectMapper.convertValue(route, new TypeReference<Map<String, Object>>() {});
+        String conversationId = state.value(TripPlanningStateKeys.INPUT_CONVERSATION_ID)
+                .map(Object::toString).orElse("unknown");
+        emitEvent(StreamChunk.nodeData("route", "route", routeData, conversationId));
     }
 
     private String buildContext(Constraints c) {

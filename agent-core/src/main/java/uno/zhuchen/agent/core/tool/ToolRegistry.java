@@ -2,10 +2,13 @@ package uno.zhuchen.agent.core.tool;
 
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.stereotype.Component;
 import uno.zhuchen.agent.core.tool.mock.MockWeatherToolCallback;
+import uno.zhuchen.workflow.evidence.FactBackedToolCallback;
+import uno.zhuchen.workflow.evidence.FactService;
 
 import java.util.Map;
 import java.util.Set;
@@ -18,12 +21,20 @@ public class ToolRegistry {
     private ToolCallbackProvider toolCallbackProvider;
     private final AskUserToolCallback askUserToolCallback;
     private final CalculatorTool calculatorTool;
+    private final FactService factService;
 
     ToolRegistry(ToolCallbackProvider toolCallbackProvider, AskUserToolCallback askUserToolCallback,
                  CalculatorTool calculatorTool) {
+        this(toolCallbackProvider, askUserToolCallback, calculatorTool, null);
+    }
+
+    @Autowired
+    ToolRegistry(ToolCallbackProvider toolCallbackProvider, AskUserToolCallback askUserToolCallback,
+                 CalculatorTool calculatorTool, FactService factService) {
         this.toolCallbackProvider = toolCallbackProvider;
         this.askUserToolCallback = askUserToolCallback;
         this.calculatorTool = calculatorTool;
+        this.factService = factService;
     }
 
     @PostConstruct
@@ -34,7 +45,9 @@ public class ToolRegistry {
             if (mcpTools != null && mcpTools.length > 0) {
                 for (ToolCallback tool : mcpTools) {
                     String toolName = tool.getToolDefinition().name();
-                    toolMap.put(toolName, tool);
+                    ToolCallback registered = factService == null
+                            ? tool : new FactBackedToolCallback(tool, factService);
+                    toolMap.put(toolName, registered);
                     log.info("注册 MCP 工具: {}", toolName);
                 }
                 log.info("成功加载 {} 个 MCP 工具", mcpTools.length);

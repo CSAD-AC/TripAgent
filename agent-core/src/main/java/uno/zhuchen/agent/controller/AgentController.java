@@ -317,8 +317,13 @@ public class AgentController {
         // 3. 主事件流（GraphStreamRunner 内部已发射 session_init + graph_topology + 全生命周期事件）
         //    注意: Sinks.Many.unicast() 只允许单订阅者，所以心跳不能用 mainStream.last() 做终止信号
         Sinks.One<Void> graphCompletionSignal = Sinks.one();
-        Flux<StreamChunk> mainStream = graphStreamRunner.runStream(
+        Flux<StreamChunk> graphStream = request.getPlanId() == null || request.getPlanId().isBlank()
+                ? graphStreamRunner.runStream(
                         user.userId(), request.getMessage(), conversationId, traceId)
+                : graphStreamRunner.runForPlan(
+                        user.userId(), request.getPlanId().trim(),
+                        request.getMessage(), conversationId, traceId);
+        Flux<StreamChunk> mainStream = graphStream
                 .doFinally(signalType -> graphCompletionSignal.tryEmitEmpty())
                 .doOnTerminate(graphCleanup)
                 .doOnCancel(() -> {

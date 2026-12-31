@@ -14,9 +14,9 @@ import {
 import '@xyflow/react/dist/style.css'
 import dagre from 'dagre'
 import { cn } from '../lib/utils'
-import type { GraphTrace, TopologyNode, TopologyEdge } from '../types'
+import type { GraphTrace, TopologyNode, TopologyEdge, NodeRunState } from '../types'
 import { NodeDetailPanel } from './NodeDetailPanel'
-import { Check, Loader2, XCircle } from 'lucide-react'
+import { Check, Loader2, XCircle, RotateCcw, ShieldAlert, GitCompareArrows } from 'lucide-react'
 
 // ─── 布局配置 ───
 
@@ -91,7 +91,24 @@ function getNodeStyle(
   currentNode?: string | null,
   completedNodes?: string[],
   nodeStatusMap?: Record<string, string>,
+  nodeRun?: NodeRunState,
 ): NodeStatusStyle {
+  if (nodeRun?.status === 'blocked') {
+    return {
+      bg: 'bg-red-50 dark:bg-red-900/30',
+      border: 'border-red-500 dark:border-red-400',
+      icon: <ShieldAlert className="w-4 h-4 text-red-500" />,
+      labelClass: 'text-red-700 dark:text-red-300',
+    }
+  }
+  if (nodeRun?.status === 'reused') {
+    return {
+      bg: 'bg-mustard-50 dark:bg-mustard-900/30',
+      border: 'border-mustard-400 dark:border-mustard-500',
+      icon: <GitCompareArrows className="w-4 h-4 text-mustard-600 dark:text-mustard-400" />,
+      labelClass: 'text-mustard-700 dark:text-mustard-300',
+    }
+  }
   // 优先使用 nodeStatusMap 中的状态
   const explicitStatus = nodeStatusMap?.[nodeId]
   if (explicitStatus === 'done' || (completedNodes?.includes(nodeId) && nodeId !== currentNode)) {
@@ -141,6 +158,7 @@ function DagNode({ data, selected }: NodeProps) {
     d.graphTrace?.currentNode,
     d.graphTrace?.completedNodes,
     d.graphTrace?.nodeStatusMap,
+    d.graphTrace?.nodeRuns?.[d.id],
   )
 
   const typeIcon = {
@@ -167,6 +185,17 @@ function DagNode({ data, selected }: NodeProps) {
       <div className="flex-1 min-w-0">
         <div className={cn('text-xs font-semibold truncate', style.labelClass)}>
           {d.label}
+        </div>
+        <div className="flex items-center gap-1 text-[9px] text-charcoal-400 dark:text-charcoal-500">
+          {d.version && <span>v{d.version}</span>}
+          {d.graphTrace?.nodeRuns?.[d.id]?.status === 'reused' && (
+            <span className="text-mustard-600 dark:text-mustard-400">复用</span>
+          )}
+          {d.graphTrace?.nodeRuns?.[d.id]?.status === 'rerun' && (
+            <span className="inline-flex items-center gap-0.5 text-terracotta-600 dark:text-terracotta-400">
+              <RotateCcw className="w-2.5 h-2.5" />重算
+            </span>
+          )}
         </div>
       </div>
 
@@ -249,14 +278,31 @@ interface GraphFlowProps {
 
 export function GraphFlow({ graphTrace, visible = true }: GraphFlowProps) {
   const [selectedNode, setSelectedNode] = useState<string | null>(null)
+  const [flowMode, setFlowMode] = useState<'control' | 'dependency'>('control')
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
 
   // 拓扑 → React Flow 节点/边
   const layout = useMemo(() => {
     if (!graphTrace?.topology) return null
-    return layoutGraph(graphTrace.topology.nodes, graphTrace.topology.edges)
-  }, [graphTrace?.topology])
+    const controlEdges = graphTrace.topology.edges
+    const dependencyEdges: TopologyEdge[] = [
+      { from: 'manager', to: 'route', label: 'constraints.route', conditions: [] },
+      { from: 'manager', to: 'itinerary', label: 'constraints.preference', conditions: [] },
+      { from: 'manager', to: 'budget', label: 'constraints.budget', conditions: [] },
+      { from: 'route', to: 'budget', label: 'route', conditions: [] },
+      { from: 'itinerary', to: 'budget', label: 'itinerary', conditions: [] },
+      { from: 'budget', to: 'validation', label: 'budget', conditions: [] },
+      { from: 'validation', to: 'report', label: 'validation', conditions: [] },
+    ].filter((edge) =>
+      graphTrace.topology?.nodes.some((node) => node.id === edge.from)
+      && graphTrace.topology?.nodes.some((node) => node.id === edge.to)
+    )
+    return layoutGraph(
+      graphTrace.topology.nodes,
+      flowMode === 'control' ? controlEdges : dependencyEdges,
+    )
+  }, [graphTrace?.topology, flowMode])
 
   // 同步布局到 React Flow state
   useMemo(() => {
@@ -293,6 +339,7 @@ export function GraphFlow({ graphTrace, visible = true }: GraphFlowProps) {
   if (!visible || !graphTrace) return null
 
   const nodeDataMap = graphTrace.nodeDataMap || {}
+  const nodeRuns = graphTrace.nodeRuns || {}
   const iterationInfo =
     graphTrace.iterationCount && graphTrace.iterationCount > 1
       ? `第 ${graphTrace.iterationCount}/${graphTrace.maxIterations} 轮回退`
@@ -300,6 +347,45 @@ export function GraphFlow({ graphTrace, visible = true }: GraphFlowProps) {
 
   return (
     <div className="relative border-b border-warm-white-200 dark:border-charcoal-700 bg-white/80 dark:bg-charcoal-900/80 backdrop-blur-sm">
+      <div className="flex items-center gap-2 px-4 py-2 border-b border-warm-white-100 dark:border-charcoal-700">
+        <div className="inline-flex rounded-lg border border-warm-white-200 dark:border-charcoal-700 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setFlowMode('control')}
+            className={cn(
+              'px-2.5 py-1 text-[11px] font-medium transition-colors',
+              flowMode === 'control'
+                ? 'bg-charcoal-900 text-warm-white dark:bg-charcoal-700'
+                : 'text-charcoal-500 hover:bg-warm-white dark:hover:bg-charcoal-800',
+            )}
+          >
+            控制流
+          </button>
+          <button
+            type="button"
+            onClick={() => setFlowMode('dependency')}
+            className={cn(
+              'px-2.5 py-1 text-[11px] font-medium transition-colors border-l border-warm-white-200 dark:border-charcoal-700',
+              flowMode === 'dependency'
+                ? 'bg-charcoal-900 text-warm-white dark:bg-charcoal-700'
+                : 'text-charcoal-500 hover:bg-warm-white dark:hover:bg-charcoal-800',
+            )}
+          >
+            数据依赖
+          </button>
+        </div>
+        {graphTrace.runId && (
+          <span className="text-[10px] font-mono text-charcoal-400 dark:text-charcoal-500">
+            run {graphTrace.runId.slice(0, 8)}
+          </span>
+        )}
+        {(graphTrace.evidenceWarnings?.length || 0) > 0 && (
+          <span className="ml-auto inline-flex items-center gap-1 rounded-full bg-mustard-50 dark:bg-mustard-900/30 px-2 py-0.5 text-[10px] font-medium text-mustard-700 dark:text-mustard-300">
+            <ShieldAlert className="w-3 h-3" />
+            {graphTrace.evidenceWarnings?.length} 条证据提醒
+          </span>
+        )}
+      </div>
       {/* 迭代标记 */}
       {iterationInfo && (
         <div className="absolute top-2 right-4 z-10 px-2 py-0.5 rounded-full text-[10px] font-medium bg-mustard-100 dark:bg-mustard-900/40 text-mustard-700 dark:text-mustard-300 border border-mustard-200 dark:border-mustard-700">
@@ -333,11 +419,17 @@ export function GraphFlow({ graphTrace, visible = true }: GraphFlowProps) {
         </div>
 
         {/* 节点详情面板 */}
-        {selectedNode && nodeDataMap[selectedNode] && (
+        {selectedNode && (
+          nodeDataMap[selectedNode]
+          || nodeRuns[selectedNode]
+          || (graphTrace.nodeProgressMap?.[selectedNode]?.length || 0) > 0
+        ) && (
           <NodeDetailPanel
             nodeId={selectedNode}
             nodeData={nodeDataMap[selectedNode]}
+            nodeRun={nodeRuns[selectedNode]}
             progressEntries={graphTrace.nodeProgressMap?.[selectedNode]}
+            evidenceWarnings={graphTrace.evidenceWarnings}
             onClose={() => setSelectedNode(null)}
           />
         )}

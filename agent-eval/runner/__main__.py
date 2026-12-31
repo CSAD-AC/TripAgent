@@ -1,12 +1,14 @@
 import argparse
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
-from runner.dataset import DatasetError, load_sets
+from runner.dataset import DatasetError, load_sets, validate_case
 from runner.graders import grade_case
+from runner.replay import run_case as run_replay_case
 from runner.report import summarize, write_report
-from runner.sse_client import run_case
+from runner.sse_client import AuthenticationError, LiveSession, run_case
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +31,13 @@ def build_parser():
     run.add_argument("--times", type=int, default=1)
     run.add_argument("--timeout", type=int, default=180)
     run.add_argument("--connect-timeout", type=int, default=None)
+
+    replay = sub.add_parser("replay", help="strictly replay one graph trace")
+    replay.add_argument("--case", required=True)
+    replay.add_argument("--bundle", required=True)
+    replay.add_argument("--java-cmd")
+    replay.add_argument("--out")
+    replay.add_argument("--timeout", type=int, default=120)
     return parser
 
 
@@ -49,6 +58,10 @@ def select_cases(cases, case_ids=None, limit=None):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.command == "replay":
+        replay_case(args)
+        return
+
     set_names = args.set or DEFAULT_SETS
     if args.command == "run":
         if args.times < 1:
@@ -73,7 +86,21 @@ def main(argv=None):
     if not cases:
         raise SystemExit("no cases selected")
 
+    username = os.environ.get("TRAVELPAL_EVAL_USERNAME", "")
+    password = os.environ.get("TRAVELPAL_EVAL_PASSWORD", "")
+    if not username.strip() or not password:
+        raise SystemExit(
+            "Set TRAVELPAL_EVAL_USERNAME and TRAVELPAL_EVAL_PASSWORD "
+            "to run against the authenticated chat endpoints."
+        )
+
     started_at = datetime.now().astimezone()
+    auth_timeout = args.connect_timeout if args.connect_timeout and args.connect_timeout > 0 else 30
+    try:
+        session = LiveSession(args.base_url, username, password, timeout_sec=auth_timeout)
+    except AuthenticationError as exc:
+        raise SystemExit(str(exc)) from None
+
     results = []
     traces = []
     total_runs = len(cases) * args.times
@@ -87,6 +114,7 @@ def main(argv=None):
                 case,
                 timeout_sec=args.timeout,
                 connect_timeout_sec=args.connect_timeout,
+                session=session,
             )
             result = grade_case(case, trace)
             result["runIndex"] = run_index
@@ -110,6 +138,53 @@ def main(argv=None):
         "totalRuns": len(results),
     }
     write_report(out_dir, summary, results, traces=traces, metadata=metadata)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    print(f"report: {out_dir.resolve()}")
+    raise SystemExit(0 if summary["failed"] == 0 else 1)
+
+
+def replay_case(args):
+    case_path = Path(args.case)
+    bundle_path = Path(args.bundle)
+    try:
+        case = json.loads(case_path.read_text(encoding="utf-8"))
+        validate_case(case, case_path, 1)
+    except (OSError, json.JSONDecodeError, DatasetError) as exc:
+        raise SystemExit(f"invalid replay case: {exc}") from exc
+    if not bundle_path.is_file():
+        raise SystemExit(f"fixture bundle not found: {bundle_path}")
+    if args.timeout < 1:
+        raise SystemExit("--timeout must be >= 1")
+
+    started_at = datetime.now().astimezone()
+    trace = run_replay_case(
+        case,
+        case_path,
+        bundle_path,
+        java_cmd=args.java_cmd,
+        root=ROOT.parent,
+        timeout_sec=args.timeout,
+    )
+    result = grade_case(case, trace)
+    result["runIndex"] = 1
+    result["traceId"] = trace.get("traceId")
+    result["durationMs"] = trace.get("durationMs", 0)
+    result["answerPreview"] = (trace.get("finalAnswer") or "")[:300]
+    result["toolNames"] = [
+        call.get("name") for call in trace.get("toolCalls", []) if call.get("name")
+    ]
+
+    summary = summarize([result])
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = Path(args.out) if args.out else ROOT / "runs" / f"replay-{stamp}"
+    metadata = {
+        "startedAt": started_at.isoformat(),
+        "mode": "strict-replay",
+        "sourceRunId": (case.get("replay") or {}).get("sourceRunId"),
+        "fixtureBundle": str(bundle_path),
+        "totalRuns": 1,
+    }
+    write_report(out_dir, summary, [result], traces=[trace], metadata=metadata)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"report: {out_dir.resolve()}")
     raise SystemExit(0 if summary["failed"] == 0 else 1)

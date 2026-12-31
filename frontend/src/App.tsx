@@ -4,14 +4,39 @@ import { ChatMessage } from './components/ChatMessage'
 import { ChatInput } from './components/ChatInput'
 import { ClarificationCard } from './components/ClarificationCard'
 import { GraphFlow } from './components/GraphFlow'
+import { TripGraph } from './components/TripGraph'
+import { ImpactDrawer } from './components/ImpactDrawer'
+import { BranchCompare } from './components/BranchCompare'
+import { EvidenceDrawer } from './components/EvidenceDrawer'
 import { MultiAgentProgress } from './components/MultiAgentProgress'
 import { useChat } from './hooks/useChat'
 import { useConversations } from './hooks/useConversations'
 import { Knowledge } from './pages/Knowledge'
 import { MemoryPanel } from './components/MemoryPanel'
-import { Menu, MapPin, GitBranch, Zap, Cpu, Rocket, Users, ArrowLeft, LogOut } from 'lucide-react'
+import {
+  Menu,
+  MapPin,
+  GitBranch,
+  Zap,
+  Cpu,
+  Rocket,
+  Users,
+  ArrowLeft,
+  LogOut,
+  Database,
+  GitCompareArrows,
+} from 'lucide-react'
 import { cn } from './lib/utils'
-import type { ApiMode, MemoryEventStatus, ModelInfo } from './types'
+import type {
+  ApiMode,
+  MemoryEventStatus,
+  ModelInfo,
+  GraphImpactPreview,
+  GraphDiff,
+  GraphMutation,
+  TripGraphProjection,
+  FactRecord,
+} from './types'
 import { LoginPage } from './auth/LoginPage'
 import { useAuth } from './auth/AuthProvider'
 import { apiFetch } from './lib/apiClient'
@@ -85,11 +110,27 @@ function AuthenticatedApp() {
     pendingClarification,
     graphTrace,
     sendMessage,
+    previewMutation,
+    rerun,
+    fork,
+    loadRunDiff,
     submitClarificationAnswer,
     stopStreaming,
     clearMessages,
     loadConversation,
   } = useChat()
+
+  const [graphSurface, setGraphSurface] = useState<'trip' | 'execution'>('trip')
+  const [tripGraph, setTripGraph] = useState<TripGraphProjection | null>(null)
+  const [tripLoading, setTripLoading] = useState(false)
+  const [tripMutationError, setTripMutationError] = useState<string>()
+  const [impactPreview, setImpactPreview] = useState<GraphImpactPreview | null>(null)
+  const [branchBaseRunId, setBranchBaseRunId] = useState<string | null>(null)
+  const [branchDiff, setBranchDiff] = useState<GraphDiff | null>(null)
+  const [branchBusy, setBranchBusy] = useState(false)
+  const [evidenceOpen, setEvidenceOpen] = useState(false)
+  const [facts, setFacts] = useState<FactRecord[]>([])
+  const [factsLoading, setFactsLoading] = useState(false)
 
   /** 已载入消息区的会话 ID：避免重复请求，也用于判断是否需要重新载入 */
   const loadedConversationRef = useRef<string | undefined>(undefined)
@@ -222,6 +263,10 @@ function AuthenticatedApp() {
       setMemoryEvents([])
       memoryResolvedRef.current = false
       clearMessages()
+      setTripGraph(null)
+      setImpactPreview(null)
+      setBranchDiff(null)
+      setBranchBaseRunId(null)
       const ok = await loadConversation(id)
       loadedConversationRef.current = ok ? id : undefined
       if (ok) void loadConversationMemoryEvents(id)
@@ -258,6 +303,137 @@ function AuthenticatedApp() {
     scheduleMemoryCheck(activeConversationIdRef.current)
   }, [fetchConversations, scheduleMemoryCheck])
 
+  const loadTripGraph = useCallback(async (planId: string) => {
+    setTripLoading(true)
+    setTripMutationError(undefined)
+    try {
+      const versionsRes = await apiFetch(`/api/plans/${planId}/versions`)
+      if (!versionsRes.ok) return
+      const versionsBody = await versionsRes.json() as {
+        code: number
+        data?: Array<{ id: string; versionNo: number; status: string; createdByRunId?: string }>
+      }
+      const versions = Array.isArray(versionsBody.data) ? versionsBody.data : []
+      const ordered = [...versions].sort((a, b) => b.versionNo - a.versionNo)
+      const latest = ordered.find((version) => version.status !== 'draft') ?? ordered[0]
+      if (!latest) {
+        setTripGraph(null)
+        return
+      }
+      const graphRes = await apiFetch(
+        `/api/plans/${planId}/versions/${latest.id}/trip-graph`
+      )
+      const graphBody = await graphRes.json() as {
+        code: number
+        data?: TripGraphProjection
+      }
+      if (graphRes.ok && graphBody.code === 200 && graphBody.data) {
+        setTripGraph({ ...graphBody.data, createdByRunId: latest.createdByRunId })
+      }
+    } catch {
+      // A projection failure must not interrupt the chat timeline.
+    } finally {
+      setTripLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    const planId = graphTrace?.planId
+    if (!planId || isLoading) return
+    void loadTripGraph(planId)
+  }, [graphTrace?.planId, graphTrace?.runId, isLoading, loadTripGraph])
+
+  useEffect(() => {
+    const currentRunId = graphTrace?.runId
+    if (!branchBaseRunId || !currentRunId || isLoading || branchBaseRunId === currentRunId) {
+      return
+    }
+    let cancelled = false
+    void loadRunDiff(branchBaseRunId, currentRunId)
+      .then((diff) => {
+        if (!cancelled) setBranchDiff(diff)
+      })
+      .catch(() => {
+        if (!cancelled) setBranchDiff(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [branchBaseRunId, graphTrace?.runId, isLoading, loadRunDiff])
+
+  const loadFacts = useCallback(async () => {
+    setFactsLoading(true)
+    try {
+      const response = await apiFetch('/api/facts?limit=100')
+      const body = await response.json() as { code: number; data?: FactRecord[] }
+      if (response.ok && body.code === 200) {
+        setFacts(Array.isArray(body.data) ? body.data : [])
+      }
+    } finally {
+      setFactsLoading(false)
+    }
+  }, [])
+
+  const openEvidence = useCallback(() => {
+    setEvidenceOpen(true)
+    void loadFacts()
+  }, [loadFacts])
+
+  const handleTripMutation = useCallback(async (mutation: GraphMutation) => {
+    const runId = mutation.type === 'REMOVE_ENTITY'
+      ? tripGraph?.createdByRunId ?? graphTrace?.runId
+      : graphTrace?.runId
+    if (!runId) return
+    setTripMutationError(undefined)
+    try {
+      const preview = await previewMutation(runId, [mutation])
+      setImpactPreview(preview)
+      setGraphSurface('execution')
+    } catch (err) {
+      setTripMutationError(err instanceof Error ? err.message : '无法预览计划变更')
+    }
+  }, [graphTrace?.runId, tripGraph?.createdByRunId, previewMutation])
+
+  const handleConfirmRerun = useCallback(async () => {
+    const runId = impactPreview?.baseRunId
+    const token = impactPreview?.previewToken
+    if (!runId || !token) return
+    setImpactPreview(null)
+    setBranchDiff(null)
+    setBranchBaseRunId(null)
+    await rerun(runId, token, handleSessionInit, handleTurnComplete)
+    setGraphSurface('trip')
+  }, [impactPreview?.baseRunId, impactPreview?.previewToken, rerun, handleSessionInit, handleTurnComplete])
+
+  const handleFork = useCallback(async () => {
+    const runId = impactPreview?.baseRunId
+    const token = impactPreview?.previewToken
+    if (!runId || !token) return
+    setBranchBaseRunId(runId)
+    setBranchDiff(null)
+    setImpactPreview(null)
+    await fork(runId, token, handleSessionInit, handleTurnComplete)
+    setGraphSurface('trip')
+  }, [impactPreview?.baseRunId, impactPreview?.previewToken, fork, handleSessionInit, handleTurnComplete])
+
+  const handlePromoteBranch = useCallback(async () => {
+    const runId = graphTrace?.runId
+    const planId = graphTrace?.planId
+    if (!runId) return
+    setBranchBusy(true)
+    try {
+      const response = await apiFetch(`/api/graph/runs/${runId}/promote`, { method: 'POST' })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (planId) await loadTripGraph(planId)
+      setBranchDiff(null)
+      setBranchBaseRunId(null)
+    } catch (err) {
+      console.error('[Graph] promote branch failed', err)
+    } finally {
+      setBranchBusy(false)
+    }
+  }, [graphTrace?.runId, graphTrace?.planId, loadTripGraph])
+
   const handleSend = useCallback(
     (content: string) => {
       void (async () => {
@@ -280,6 +456,10 @@ function AuthenticatedApp() {
         } else {
           setPendingMemoryEvent(null)
         }
+        if (apiMode === 'graph') {
+          setGraphSurface('execution')
+          setBranchDiff(null)
+        }
         sendMessage(
           content,
           apiMode,
@@ -287,13 +467,15 @@ function AuthenticatedApp() {
           selectedModelId || undefined,
           apiMode === 'react' ? superMode : false,
           handleSessionInit,
-          handleTurnComplete
+          handleTurnComplete,
+          apiMode === 'graph' ? graphTrace?.planId : undefined,
         )
       })()
     },
     [
       apiMode,
       conversationId,
+      graphTrace?.planId,
       handleSessionInit,
       handleTurnComplete,
       memoryEvents,
@@ -355,6 +537,10 @@ function AuthenticatedApp() {
     setPendingMemoryEvent(null)
     memoryResolvedRef.current = false
     clearMessages()
+    setTripGraph(null)
+    setImpactPreview(null)
+    setBranchDiff(null)
+    setBranchBaseRunId(null)
     setSidebarOpen(false)
   }, [newConversation, clearMessages])
 
@@ -368,6 +554,10 @@ function AuthenticatedApp() {
         setMemoryEvents([])
         setPendingMemoryEvent(null)
         clearMessages()
+        setTripGraph(null)
+        setImpactPreview(null)
+        setBranchDiff(null)
+        setBranchBaseRunId(null)
       }
     },
     [deleteConversation, conversationId, clearMessages]
@@ -399,6 +589,11 @@ function AuthenticatedApp() {
       behavior: prefersReduced ? 'auto' : 'smooth',
     })
   }, [messages, streamContent, pendingClarification, memoryEvents, pendingMemoryEvent])
+
+  const effectiveGraphSurface =
+    isLoading && (!tripGraph || tripGraph.planId !== graphTrace?.planId)
+      ? 'execution'
+      : graphSurface
 
   return (
     <div className="h-screen flex overflow-hidden bg-warm-white dark:bg-[#1a1a1a]">
@@ -600,15 +795,99 @@ function AuthenticatedApp() {
           <Knowledge />
         ) : (
           <>
-        {/* Graph 模式 DAG 流程图 */}
-        {apiMode === 'graph' && graphTrace && (
-          <GraphFlow
-            graphTrace={
-              isLoading || graphTrace.completedNodes.length > 0
-                ? graphTrace
-                : null
+        {/* Graph 双视图：Trip Graph 是用户主视图，Execution Graph 用于调试与追踪 */}
+        {apiMode === 'graph' && (graphTrace || tripGraph) && (
+          <div className="border-b border-warm-white-200 dark:border-charcoal-700 bg-warm-white/60 dark:bg-charcoal-900/60">
+            <div className="max-w-5xl mx-auto px-4 py-2 flex items-center gap-2">
+              <div className="inline-flex rounded-lg overflow-hidden border border-warm-white-200 dark:border-charcoal-700">
+                <button
+                  type="button"
+                  onClick={() => setGraphSurface('trip')}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium transition-colors',
+                    effectiveGraphSurface === 'trip'
+                      ? 'bg-white dark:bg-charcoal-700 text-charcoal-900 dark:text-warm-white'
+                      : 'text-charcoal-500 hover:bg-white/70 dark:hover:bg-charcoal-800',
+                  )}
+                >
+                  <MapPin className="w-3.5 h-3.5" />
+                  行程图
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGraphSurface('execution')}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium border-l border-warm-white-200 dark:border-charcoal-700 transition-colors',
+                    effectiveGraphSurface === 'execution'
+                      ? 'bg-white dark:bg-charcoal-700 text-charcoal-900 dark:text-warm-white'
+                      : 'text-charcoal-500 hover:bg-white/70 dark:hover:bg-charcoal-800',
+                  )}
+                >
+                  <GitBranch className="w-3.5 h-3.5" />
+                  执行图
+                </button>
+              </div>
+              {graphTrace?.runId && (
+                <span className="hidden sm:inline text-[10px] font-mono text-charcoal-400">
+                  run {graphTrace.runId.slice(0, 8)}
+                </span>
+              )}
+              <div className="ml-auto flex items-center gap-1.5">
+                {branchDiff && (
+                  <button
+                    type="button"
+                    onClick={() => setGraphSurface('trip')}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium text-charcoal-600 dark:text-charcoal-300 hover:bg-white dark:hover:bg-charcoal-800"
+                  >
+                    <GitCompareArrows className="w-3.5 h-3.5" />
+                    查看比较
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={openEvidence}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium text-charcoal-600 dark:text-charcoal-300 hover:bg-white dark:hover:bg-charcoal-800"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  证据
+                  {(graphTrace?.evidenceWarnings?.length || 0) > 0 && (
+                    <span className="min-w-4 h-4 px-1 rounded-full bg-mustard-100 dark:bg-mustard-900/40 text-[9px] text-mustard-700 dark:text-mustard-300 inline-flex items-center justify-center">
+                      {graphTrace?.evidenceWarnings?.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {apiMode === 'graph' && branchDiff && (
+          <BranchCompare
+            left={branchDiff}
+            busy={branchBusy}
+            onPromote={() => void handlePromoteBranch()}
+            onClose={() => {
+              setBranchDiff(null)
+              setBranchBaseRunId(null)
+            }}
+          />
+        )}
+
+        {apiMode === 'graph' && effectiveGraphSurface === 'trip' && (
+          <TripGraph
+            version={
+              tripGraph && tripGraph.planId === graphTrace?.planId ? tripGraph : null
             }
-            visible={isLoading || graphTrace.completedNodes.length > 0}
+            loading={tripLoading}
+            mutationError={tripMutationError}
+            onMutate={(mutation) => void handleTripMutation(mutation)}
+          />
+        )}
+
+        {apiMode === 'graph' && effectiveGraphSurface === 'execution' && graphTrace && (
+          <GraphFlow
+            graphTrace={graphTrace}
+            visible={isLoading || graphTrace.completedNodes.length > 0 || !!graphTrace.topology}
           />
         )}
 
@@ -686,6 +965,23 @@ function AuthenticatedApp() {
         )}
       </div>
 
+      <ImpactDrawer
+        open={!!impactPreview}
+        preview={impactPreview}
+        busy={isLoading}
+        onCancel={() => {
+          if (!isLoading) setImpactPreview(null)
+        }}
+        onConfirm={() => void handleConfirmRerun()}
+        onFork={() => void handleFork()}
+      />
+      <EvidenceDrawer
+        open={evidenceOpen}
+        facts={facts}
+        loading={factsLoading}
+        onRefresh={() => void loadFacts()}
+        onClose={() => setEvidenceOpen(false)}
+      />
     </div>
   )
 }

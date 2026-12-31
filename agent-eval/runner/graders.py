@@ -145,6 +145,44 @@ def grade_case(case, trace):
     if "maxFallbacks" in expect and trace.get("graphIterations", 0) > expect["maxFallbacks"]:
         warnings.append("process.max_fallbacks")
 
+    expected_fact_warnings = expect.get("factWarnings")
+    if expected_fact_warnings is not None:
+        if not isinstance(expected_fact_warnings, list):
+            failures.append("factWarnings.expect_shape")
+        else:
+            actual_fact_warnings = trace.get("factWarnings", [])
+            if not isinstance(actual_fact_warnings, list):
+                failures.append("factWarnings.shape")
+            else:
+                for expected in expected_fact_warnings:
+                    if not any(
+                        str(actual) == str(expected)
+                        or str(actual).startswith(f"{expected}:")
+                        for actual in actual_fact_warnings
+                    ):
+                        failures.append(f"factWarnings.missing:{expected}")
+
+    expected_graph = expect.get("graph")
+    if expected_graph is not None:
+        if not isinstance(expected_graph, dict):
+            failures.append("graph.expect_shape")
+        else:
+            actual_graph = trace.get("graph")
+            if not isinstance(actual_graph, dict):
+                failures.append("graph.shape")
+            else:
+                for field in ("reusedNodes", "rerunNodes"):
+                    expected_nodes = expected_graph.get(field)
+                    if expected_nodes is None:
+                        continue
+                    actual_nodes = actual_graph.get(field, [])
+                    if not isinstance(expected_nodes, list) or not isinstance(actual_nodes, list):
+                        failures.append(f"graph.{field}.shape")
+                        continue
+                    missing = sorted(set(expected_nodes).difference(actual_nodes))
+                    if missing:
+                        failures.append(f"graph.{field}:{','.join(missing)}")
+
     clarify = case.get("clarify") or {}
     expect_asked = bool(clarify.get("expectAsked", False))
     if trace.get("clarified") != expect_asked:

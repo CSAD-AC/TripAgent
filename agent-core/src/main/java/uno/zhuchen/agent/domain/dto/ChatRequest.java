@@ -32,6 +32,11 @@ public class ChatRequest {
     private String conversationId;
 
     /**
+     * 已有旅行计划 ID（可选）。仅在 Graph 模式下生效；传入后创建该计划的新候选版本。
+     */
+    private String planId;
+
+    /**
      * 模型业务 ID（可选, 见 GET /api/models）
      *
      * 规则：

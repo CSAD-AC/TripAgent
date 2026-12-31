@@ -24,10 +24,14 @@ import uno.zhuchen.agent.core.memory.block.MemoryKeywordTrigger;
 import uno.zhuchen.agent.core.memory.block.MemoryRawEventService;
 import uno.zhuchen.agent.domain.dto.StreamChunk;
 import uno.zhuchen.workflow.agent.BaseAgent;
+import uno.zhuchen.workflow.run.GraphArtifactCodec;
+import uno.zhuchen.workflow.run.GraphWorkflowService;
+import uno.zhuchen.workflow.run.NodeCatalog;
+import uno.zhuchen.workflow.run.model.GraphLaunchContext;
+import uno.zhuchen.workflow.run.model.GraphReuseBinding;
 import uno.zhuchen.workflow.state.TripPlanningStateKeys;
 import uno.zhuchen.workflow.state.WorkflowConstants;
-import uno.zhuchen.workflow.util.GraphEventEmitter;
-import uno.zhuchen.workflow.util.GraphEventRouter;
+import uno.zhuchen.workflow.state.ValidationReport;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -69,27 +73,30 @@ public class GraphStreamRunner {
     private static final Logger log = LoggerFactory.getLogger(GraphStreamRunner.class);
 
     private final TripPlanningGraphBuilder graphBuilder;
-    private final GraphEventRouter graphEventRouter;
     private final ChatMemory chatMemory;
     private final ModelRouter modelRouter;
     private final LongTermMemoryContextBuilder memoryContextBuilder;
     private final MemoryRawEventService rawEventService;
+    private final GraphWorkflowService graphWorkflowService;
+    private final GraphArtifactCodec artifactCodec;
     /** 指向 mcp-server, 用于 Graph 报告自动沉淀进知识库(graph_report) */
     private final WebClient mcpClient;
 
     public GraphStreamRunner(TripPlanningGraphBuilder graphBuilder,
-                             GraphEventRouter graphEventRouter,
                              ChatMemory chatMemory,
                              ModelRouter modelRouter,
                              McpClientProperties mcp,
                              LongTermMemoryContextBuilder memoryContextBuilder,
-                             MemoryRawEventService rawEventService) {
+                             MemoryRawEventService rawEventService,
+                             GraphWorkflowService graphWorkflowService,
+                             GraphArtifactCodec artifactCodec) {
         this.graphBuilder = graphBuilder;
-        this.graphEventRouter = graphEventRouter;
         this.chatMemory = chatMemory;
         this.modelRouter = modelRouter;
         this.memoryContextBuilder = memoryContextBuilder;
         this.rawEventService = rawEventService;
+        this.graphWorkflowService = graphWorkflowService;
+        this.artifactCodec = artifactCodec;
         this.mcpClient = WebClient.builder().baseUrl(mcp.getServerUrl()).build();
     }
 
@@ -112,27 +119,45 @@ public class GraphStreamRunner {
         if (traceId == null || traceId.isBlank()) {
             traceId = UUID.randomUUID().toString().substring(0, 8);
         }
-        final String convId = conversationId;
-        final String trace = traceId;
+        GraphLaunchContext launch = graphWorkflowService.createInitialRun(
+                userId, conversationId, rawRequest, traceId);
+        return startRun(launch, userId, traceId);
+    }
 
-        // 1. 创建事件 sink（单发射器）
+    public Flux<StreamChunk> runExisting(String userId, String runId, String traceId) {
+        GraphLaunchContext launch = graphWorkflowService.launchContext(userId, runId);
+        String trace = traceId == null || traceId.isBlank()
+                ? UUID.randomUUID().toString().substring(0, 8) : traceId;
+        return startRun(launch, userId, trace);
+    }
+
+    public Flux<StreamChunk> runForPlan(String userId, String planId, String rawRequest,
+                                        String conversationId, String traceId) {
+        String trace = traceId == null || traceId.isBlank()
+                ? UUID.randomUUID().toString().substring(0, 8) : traceId;
+        GraphLaunchContext launch = graphWorkflowService.createPlanRun(
+                userId, planId, rawRequest, conversationId, trace);
+        return startRun(launch, userId, trace);
+    }
+
+    private Flux<StreamChunk> startRun(GraphLaunchContext launch, String userId, String traceId) {
         Sinks.Many<StreamChunk> sink = Sinks.many().unicast().onBackpressureBuffer();
-
-        // 用于异常回调中计算耗时（C5/M9：异步异常也要带真实耗时）
         long startMs = System.currentTimeMillis();
 
-        // 2. 发射前两个事件：会话初始化（携带 traceId）+ 拓扑定义
-        safelyEmit(sink, StreamChunk.sessionInit(convId, trace));
-        safelyEmit(sink, buildTopologyEvent(convId));
+        publish(launch.getRunId(), sink, StreamChunk.sessionInit(
+                launch.getConversationId(), traceId, launch.getRunId(), launch.getPlanId()));
+        publish(launch.getRunId(), sink, buildTopologyEvent(launch.getConversationId()));
 
-        // 3. 后台线程执行 Graph（boundedElastic 上不阻塞 Netty）
-        Mono.fromRunnable(() -> runGraphAndEmit(userId, rawRequest, convId, trace, sink))
+        Mono.fromRunnable(() -> runGraphAndEmit(launch, userId, traceId, sink))
                 .subscribeOn(Schedulers.boundedElastic())
                 .subscribe(null,
                         err -> {
-                            log.error("[traceId={}] [GraphStreamRunner] 异步异常: {}", trace, err.getMessage(), err);
+                            log.error("[traceId={}] [GraphStreamRunner] 异步异常: {}",
+                                    traceId, err.getMessage(), err);
                             long asyncDuration = System.currentTimeMillis() - startMs;
-                            safelyEmit(sink, StreamChunk.error(convId, "Graph 执行异常: " + err.getMessage(), asyncDuration));
+                            publish(launch.getRunId(), sink, StreamChunk.error(
+                                    launch.getConversationId(),
+                                    "Graph 执行异常: " + err.getMessage(), asyncDuration));
                             sink.tryEmitComplete();
                         },
                         () -> { /* sink 已在 runGraphAndEmit 中完成 */ });
@@ -143,23 +168,36 @@ public class GraphStreamRunner {
     /**
      * 同步执行 Graph 并实时发射事件到 sink
      */
-    private void runGraphAndEmit(String userId, String rawRequest, String conversationId, String traceId,
+    private void runGraphAndEmit(GraphLaunchContext launch, String userId, String traceId,
                                   Sinks.Many<StreamChunk> sink) {
+        String rawRequest = launch.getRawRequest();
+        String conversationId = launch.getConversationId();
+        String runId = launch.getRunId();
         // 单一错误发射入口:doOnError / catch / subscribe 三条路径之间用 AtomicBoolean 把关,
         // 避免同一个异常被推三次 error 事件 (C5 修复)
         AtomicBoolean errorEmitted = new AtomicBoolean(false);
         long startMs = System.currentTimeMillis();
-        GraphEventEmitter sinkEmitter = chunk -> safelyEmit(sink, chunk);
-        graphEventRouter.register(conversationId, sinkEmitter);
         try {
             chatMemory.claim(userId, conversationId, "graph", modelRouter.resolveModelName(null));
-            CompiledGraph graph = graphBuilder.build(graphEventRouter.emitter());
+            CompiledGraph graph = graphBuilder.build(chunk -> {
+                chunk.setConversationId(conversationId);
+                publish(runId, sink, chunk);
+            });
 
             Map<String, Object> input = new HashMap<>();
             input.put(TripPlanningStateKeys.INPUT_RAW_REQUEST, rawRequest);
             input.put(TripPlanningStateKeys.INPUT_CONVERSATION_ID, conversationId);
-            // 写入 state 供 BaseAgent.apply (同步 NodeAction 入口) 读取并拼到 log 中
             input.put(TripPlanningStateKeys.INPUT_TRACE_ID, traceId);
+            input.put(TripPlanningStateKeys.INPUT_RUN_ID, runId);
+            input.put(TripPlanningStateKeys.INPUT_USER_ID, userId);
+            input.put(TripPlanningStateKeys.INPUT_REUSE_OUTPUTS, launch.getReuseBindings());
+            if (!launch.getEntityRemovalOutputs().isEmpty()) {
+                input.put(TripPlanningStateKeys.INPUT_ENTITY_REMOVAL_OUTPUTS, launch.getEntityRemovalOutputs());
+            }
+            if (launch.getConstraintsOverride() != null) {
+                input.put(TripPlanningStateKeys.INPUT_CONSTRAINTS_OVERRIDE,
+                        launch.getConstraintsOverride());
+            }
             try {
                 String memorySection = memoryContextBuilder.render(userId);
                 if (memorySection != null && !memorySection.isBlank()) {
@@ -170,11 +208,11 @@ public class GraphStreamRunner {
             }
 
             RunnableConfig config = RunnableConfig.builder()
-                    .threadId(conversationId)
+                    .threadId(runId)
                     .build();
 
             // 初始状态：startNode（manager）开始运行
-            safelyEmit(sink, StreamChunk.nodeStatus("manager", "running", conversationId));
+            publish(runId, sink, StreamChunk.nodeStatus("manager", "running", conversationId));
 
             // 迭代跟踪 + 并行 join 计数
             AtomicInteger lastIteration = new AtomicInteger(0);
@@ -182,7 +220,11 @@ public class GraphStreamRunner {
 
             // 逐个处理 Graph 节点输出
             graph.stream(input, config)
-                    .doOnNext(output -> processOutput(output, conversationId, lastIteration, parallelCompletionCount, sink))
+                    .doOnNext(output -> {
+                        persistNodeOutput(launch, output, sink);
+                        processOutput(runId, output, conversationId,
+                                lastIteration, parallelCompletionCount, sink);
+                    })
                     .doOnError(err -> {
                         // 不在这里发射 error 事件，统一交给下方 catch 块 (C5 修复)
                         log.debug("[traceId={}] [GraphStreamRunner] Graph stream 异常已上抛: {}",
@@ -192,23 +234,51 @@ public class GraphStreamRunner {
 
             // Graph 正常结束: 先落库(可回看/续聊), 再沉淀到知识库, 最后发射最终报告事件(M1)
             String finalReport = extractReport(graph, config, traceId);
+            boolean validationWarning = validationWarning(graph, config);
+            String runStatus = validationWarning ? "COMPLETED_WITH_WARNINGS" : "COMPLETED";
+            graphWorkflowService.finishRun(runId, runStatus, validationWarning);
             persistGraph(userId, conversationId, rawRequest, finalReport, traceId);
             remember(userId, conversationId, rawRequest);
             precipitateReport(conversationId, finalReport);
-            safelyEmit(sink, StreamChunk.final_(conversationId, finalReport,
+            publish(runId, sink, StreamChunk.final_(conversationId, finalReport,
                     System.currentTimeMillis() - startMs));
 
         } catch (Exception e) {
             log.error("[traceId={}] [GraphStreamRunner] Graph 执行异常: {}", traceId, e.getMessage(), e);
+            graphWorkflowService.finishRun(runId, "FAILED", false);
             if (errorEmitted.compareAndSet(false, true)) {
-                safelyEmit(sink, StreamChunk.error(conversationId,
+                publish(runId, sink, StreamChunk.error(conversationId,
                         "Graph 执行失败: " + e.getMessage(),
                         System.currentTimeMillis() - startMs));
             }
         } finally {
-            graphEventRouter.unregister(conversationId, sinkEmitter);
             sink.tryEmitComplete();
         }
+    }
+
+    private void persistNodeOutput(GraphLaunchContext launch, NodeOutput output,
+                                   Sinks.Many<StreamChunk> sink) {
+        String nodeId = output.node();
+        if (nodeId == null || nodeId.startsWith("__") || "parallel_group".equals(nodeId)) {
+            return;
+        }
+        String runId = launch.getRunId();
+        String conversationId = launch.getConversationId();
+        String agentName = NodeCatalog.descriptor(nodeId).agentName();
+        GraphReuseBinding binding = launch.getReuseBindings() == null
+                ? null : launch.getReuseBindings().get(agentName);
+        if (binding != null) {
+            graphWorkflowService.recordReusedNode(runId, nodeId, binding.artifactId());
+            publish(runId, sink, StreamChunk.nodeReused(
+                    nodeId, binding.artifactId(), conversationId));
+            return;
+        }
+        Map<String, Object> extracted = artifactCodec.extractOutput(nodeId, output.state());
+        String payload = artifactCodec.encode(nodeId, extracted);
+        String artifactId = graphWorkflowService.completeLatestWithArtifact(
+                runId, nodeId, payload);
+        publish(runId, sink, StreamChunk.artifactSaved(
+                nodeId, artifactId, artifactCodec.contentHash(payload), conversationId));
     }
 
     private void remember(String userId, String conversationId, String rawRequest) {
@@ -236,7 +306,7 @@ public class GraphStreamRunner {
      *   <li>检测迭代计数变化 → {@code graph_iteration}</li>
      * </ul>
      */
-    private void processOutput(NodeOutput output, String conversationId,
+    private void processOutput(String runId, NodeOutput output, String conversationId,
                                 AtomicInteger lastIteration,
                                 AtomicInteger parallelCompletionCount,
                                 Sinks.Many<StreamChunk> sink) {
@@ -251,17 +321,19 @@ public class GraphStreamRunner {
         }
 
         // 1. 当前节点完成
-        safelyEmit(sink, StreamChunk.nodeStatus(node, "done", conversationId));
+        publish(runId, sink, StreamChunk.nodeStatus(node, "done", conversationId));
 
         // ───────── 分支 A:parallel_group 完成 → fan-out 两路并行 ─────────
         if ("parallel_group".equals(node)) {
             // 两条 fan-out 边同时点亮,前端 DAG 立即可见
-            safelyEmit(sink, StreamChunk.branchTaken("parallel_group", "route", "fanout_route", conversationId));
-            safelyEmit(sink, StreamChunk.nodeStatus("route", "running", conversationId));
-            safelyEmit(sink, StreamChunk.branchTaken("parallel_group", "itinerary", "fanout_itinerary", conversationId));
-            safelyEmit(sink, StreamChunk.nodeStatus("itinerary", "running", conversationId));
+            publish(runId, sink, StreamChunk.branchTaken(
+                    "parallel_group", "route", "fanout_route", conversationId));
+            publish(runId, sink, StreamChunk.nodeStatus("route", "running", conversationId));
+            publish(runId, sink, StreamChunk.branchTaken(
+                    "parallel_group", "itinerary", "fanout_itinerary", conversationId));
+            publish(runId, sink, StreamChunk.nodeStatus("itinerary", "running", conversationId));
             // fan-out 跳过常规 next-node 解析,直接返回
-            emitIterationIfChanged(outputState, lastIteration, conversationId, sink);
+            emitIterationIfChanged(runId, outputState, lastIteration, conversationId, sink);
             return;
         }
 
@@ -271,9 +343,11 @@ public class GraphStreamRunner {
             parallelCompletionCount.incrementAndGet();
             if (parallelCompletionCount.get() >= 2) {
                 // 两边都完成,触发 join:对称发两条 join 边 + budget running
-                safelyEmit(sink, StreamChunk.branchTaken("route", "budget", "joined", conversationId));
-                safelyEmit(sink, StreamChunk.branchTaken("itinerary", "budget", "joined", conversationId));
-                safelyEmit(sink, StreamChunk.nodeStatus("budget", "running", conversationId));
+                publish(runId, sink, StreamChunk.branchTaken(
+                        "route", "budget", "joined", conversationId));
+                publish(runId, sink, StreamChunk.branchTaken(
+                        "itinerary", "budget", "joined", conversationId));
+                publish(runId, sink, StreamChunk.nodeStatus("budget", "running", conversationId));
             }
             // count<2 时不发任何 join/budget 事件,等待另一边
             return;
@@ -283,18 +357,19 @@ public class GraphStreamRunner {
         String nextPhysical = resolveNextRunning(node, outputState);
         if (!nextPhysical.isEmpty()) {
             String condition = resolveConditionLabel(node, nextPhysical, outputState);
-            safelyEmit(sink, StreamChunk.branchTaken(node, nextPhysical, condition, conversationId));
-            safelyEmit(sink, StreamChunk.nodeStatus(nextPhysical, "running", conversationId));
+            publish(runId, sink, StreamChunk.branchTaken(
+                    node, nextPhysical, condition, conversationId));
+            publish(runId, sink, StreamChunk.nodeStatus(nextPhysical, "running", conversationId));
         }
 
         // iteration 跟踪（Manager 回退场景）
-        emitIterationIfChanged(outputState, lastIteration, conversationId, sink);
+        emitIterationIfChanged(runId, outputState, lastIteration, conversationId, sink);
     }
 
     /**
      * 检测 iteration_count 变化并发射 graph_iteration 事件
      */
-    private void emitIterationIfChanged(OverAllState outputState, AtomicInteger lastIteration,
+    private void emitIterationIfChanged(String runId, OverAllState outputState, AtomicInteger lastIteration,
                                          String conversationId, Sinks.Many<StreamChunk> sink) {
         if (outputState == null) return;
         int currentIteration = outputState.value(TripPlanningStateKeys.CONTROL_ITERATION_COUNT)
@@ -308,7 +383,7 @@ public class GraphStreamRunner {
             String reason = outputState.value(TripPlanningStateKeys.CONTROL_WARNINGS)
                     .map(Object::toString)
                     .orElse("第 " + currentIteration + " 次回退");
-            safelyEmit(sink, StreamChunk.graphIteration(
+            publish(runId, sink, StreamChunk.graphIteration(
                     currentIteration, WorkflowConstants.MAX_ITERATIONS, reason, conversationId));
         }
     }
@@ -496,6 +571,16 @@ public class GraphStreamRunner {
         m.put("label", label);
         m.put("type", type);
         m.put("description", description);
+        try {
+            var contract = NodeCatalog.descriptor(id);
+            m.put("version", contract.nodeVersion());
+            m.put("cacheable", contract.cacheable());
+            m.put("reads", contract.projections());
+            m.put("writes", contract.outputArtifacts().stream()
+                    .map(artifact -> artifact.value()).toList());
+        } catch (IllegalArgumentException ignored) {
+            // 虚拟 fan-out 节点不属于持久化节点目录
+        }
         return m;
     }
 
@@ -509,6 +594,33 @@ public class GraphStreamRunner {
     }
 
     // ============ 安全发射 ============
+
+    private boolean validationWarning(CompiledGraph graph, RunnableConfig config) {
+        try {
+            OverAllState state = graph.getState(config).state();
+            ValidationReport report = state.value(TripPlanningStateKeys.VALIDATION_REPORT)
+                    .filter(ValidationReport.class::isInstance)
+                    .map(ValidationReport.class::cast)
+                    .orElse(null);
+            return report != null && !Boolean.TRUE.equals(report.getPassed());
+        } catch (Exception e) {
+            log.warn("[GraphStreamRunner] 读取校验状态失败: {}", e.getMessage());
+            return true;
+        }
+    }
+
+    private void publish(String runId, Sinks.Many<StreamChunk> sink, StreamChunk event) {
+        synchronized (sink) {
+            event.setRunId(runId);
+            try {
+                graphWorkflowService.appendEvent(runId, event);
+            } catch (Exception e) {
+                log.error("[GraphStreamRunner] 持久化事件失败: runId={}, type={}, error={}",
+                        runId, event.getType(), e.getMessage());
+            }
+            safelyEmit(sink, event);
+        }
+    }
 
     private static void safelyEmit(Sinks.Many<StreamChunk> sink, StreamChunk event) {
         Sinks.EmitResult result;

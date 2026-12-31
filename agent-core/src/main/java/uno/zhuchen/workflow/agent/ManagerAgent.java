@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.stereotype.Component;
 import uno.zhuchen.agent.domain.dto.StreamChunk;
+import uno.zhuchen.workflow.run.GraphExecutionHook;
 import uno.zhuchen.agent.core.llm.ChatModel;
 import uno.zhuchen.agent.core.tool.AskUserTool;
 import uno.zhuchen.agent.core.tool.AskUserToolCallback;
@@ -180,8 +181,9 @@ public class ManagerAgent extends BaseAgent {
     private final JsonExtractor jsonExtractor;
 
     public ManagerAgent(ChatModel chatModel, AskUserTool askUserTool,
-                        AskUserToolCallback askUserToolCallback, ObjectMapper objectMapper) {
-        super("ManagerAgent", chatModel, null);
+                        AskUserToolCallback askUserToolCallback, ObjectMapper objectMapper,
+                        GraphExecutionHook executionHook) {
+        super("ManagerAgent", chatModel, null, executionHook);
         this.askUserTool = askUserTool;
         this.askUserToolCallback = askUserToolCallback;
         this.objectMapper = objectMapper;
@@ -220,6 +222,24 @@ public class ManagerAgent extends BaseAgent {
      * 直到信息足够后输出完整的约束 JSON。Java 只负责执行工具调用并将结果喂回 LLM。
      */
     private Map<String, Object> handleFirstTime(OverAllState state, String traceId) {
+        Object overrideValue = state.value(TripPlanningStateKeys.INPUT_CONSTRAINTS_OVERRIDE).orElse(null);
+        if (overrideValue instanceof Constraints constraints && constraints.isComplete()) {
+            String conversationId = state.value(TripPlanningStateKeys.INPUT_CONVERSATION_ID)
+                    .map(Object::toString)
+                    .orElse("unknown");
+            log.info("[traceId={}] [ManagerAgent] 使用用户结构化修改后的约束, 跳过 LLM 提取",
+                    traceId);
+            emitEvent(StreamChunk.nodeData("manager", "constraints",
+                    objectMapper.convertValue(constraints,
+                            new TypeReference<Map<String, Object>>() {}),
+                    conversationId));
+            return Map.of(
+                    TripPlanningStateKeys.CONSTRAINTS, constraints,
+                    TripPlanningStateKeys.CONTROL_ITERATION_COUNT, 1,
+                    TripPlanningStateKeys.CONTROL_NEXT_NODE, NextNode.WORKER_GROUP.key(),
+                    TripPlanningStateKeys.OUTPUT_STATUS, "constraints_override"
+            );
+        }
         String rawRequest = state.value(TripPlanningStateKeys.INPUT_RAW_REQUEST)
                 .map(Object::toString)
                 .orElseThrow(() -> new IllegalStateException("raw_request missing"));

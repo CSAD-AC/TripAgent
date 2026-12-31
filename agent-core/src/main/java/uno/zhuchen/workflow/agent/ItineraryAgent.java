@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import uno.zhuchen.agent.domain.dto.StreamChunk;
+import uno.zhuchen.workflow.run.GraphExecutionHook;
 import uno.zhuchen.agent.core.llm.ChatModel;
 import uno.zhuchen.agent.core.tool.ToolRegistry;
 import uno.zhuchen.workflow.state.Constraints;
@@ -109,14 +110,22 @@ public class ItineraryAgent extends BaseAgent {
     private final ObjectMapper objectMapper;
     private final JsonExtractor jsonExtractor;
 
-    public ItineraryAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
-        super("ItineraryAgent", chatModel, toolRegistry);
+    public ItineraryAgent(ChatModel chatModel, ToolRegistry toolRegistry, ObjectMapper objectMapper,
+                          GraphExecutionHook executionHook) {
+        super("ItineraryAgent", chatModel, toolRegistry, executionHook);
         this.objectMapper = objectMapper;
         this.jsonExtractor = new JsonExtractor(objectMapper);
     }
 
     @Override
     protected Map<String, Object> doExecute(OverAllState state) {
+        Map<String, Object> edited = entityRemovalOutput(state, "itinerary");
+        if (!edited.isEmpty()) {
+            @SuppressWarnings("unchecked")
+            List<DayPlan> itinerary = (List<DayPlan>) edited.get(TripPlanningStateKeys.WORKER_ITINERARY);
+            emitItineraryData(state, itinerary);
+            return edited;
+        }
         String traceId = state.value(TripPlanningStateKeys.INPUT_TRACE_ID)
                 .map(Object::toString).orElse("");
         Constraints constraints = findConstraints(state).orElse(null);
@@ -165,18 +174,20 @@ public class ItineraryAgent extends BaseAgent {
 
         log.info("[traceId={}] [ItineraryAgent] 行程编排完成: {} 天", traceId, itinerary.size());
 
-        // 发射 dayplans 数据事件
-        List<Map<String, Object>> daysList = itinerary.stream()
-                .map(day -> objectMapper.convertValue(day, new TypeReference<Map<String, Object>>() {}))
-                .toList();
-        String itineraryConvId = state.value(TripPlanningStateKeys.INPUT_CONVERSATION_ID)
-                .map(Object::toString).orElse("unknown");
-        emitEvent(StreamChunk.nodeData("itinerary", "dayplans", Map.of("days", daysList), itineraryConvId));
-
+        emitItineraryData(state, itinerary);
         result.put(TripPlanningStateKeys.WORKER_ITINERARY, itinerary);
         result.put(TripPlanningStateKeys.CONTROL_NEXT_NODE, NextNode.BUDGET.key());
         result.put(TripPlanningStateKeys.OUTPUT_STATUS, "itinerary_done");
         return result;
+    }
+
+    private void emitItineraryData(OverAllState state, List<DayPlan> itinerary) {
+        List<Map<String, Object>> daysList = itinerary.stream()
+                .map(day -> objectMapper.convertValue(day, new TypeReference<Map<String, Object>>() {}))
+                .toList();
+        String conversationId = state.value(TripPlanningStateKeys.INPUT_CONVERSATION_ID)
+                .map(Object::toString).orElse("unknown");
+        emitEvent(StreamChunk.nodeData("itinerary", "dayplans", Map.of("days", daysList), conversationId));
     }
 
     private String buildContext(Constraints c) {

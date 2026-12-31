@@ -94,6 +94,32 @@ def validate_case(case, path, line_no):
         if not isinstance(clarify, dict) or not isinstance(clarify.get("expectAsked"), bool):
             raise DatasetError(f"{path}:{line_no}: clarify.expectAsked must be boolean")
 
+    replay = case.get("replay")
+    if replay is not None:
+        if not isinstance(replay, dict):
+            raise DatasetError(f"{path}:{line_no}: replay must be an object")
+        if not isinstance(replay.get("strict"), bool):
+            raise DatasetError(f"{path}:{line_no}: replay.strict must be boolean")
+        if replay["strict"] and not (
+            isinstance(replay.get("fixtureBundle"), str)
+            and replay["fixtureBundle"].strip()
+        ):
+            raise DatasetError(
+                f"{path}:{line_no}: replay.fixtureBundle is required in strict mode"
+            )
+
+    if "factWarnings" in expect and not isinstance(expect["factWarnings"], list):
+        raise DatasetError(f"{path}:{line_no}: expect.factWarnings must be a list")
+    graph_expect = expect.get("graph")
+    if graph_expect is not None:
+        if not isinstance(graph_expect, dict):
+            raise DatasetError(f"{path}:{line_no}: expect.graph must be an object")
+        for key in ("reusedNodes", "rerunNodes"):
+            if key in graph_expect and not isinstance(graph_expect[key], list):
+                raise DatasetError(
+                    f"{path}:{line_no}: expect.graph.{key} must be a list"
+                )
+
 
 def validate_unique_ids(cases):
     counts = Counter(case["id"] for case in cases)

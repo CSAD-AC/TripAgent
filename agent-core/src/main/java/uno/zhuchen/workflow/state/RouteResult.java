@@ -47,6 +47,9 @@ public class RouteResult {
     @Builder
     public static class RouteSegment {
 
+        /** 服务端分配的稳定路线段实体 ID */
+        private String routeSegmentId;
+
         /** 交通方式: train / flight / self-drive / bus */
         private String mode;
 
@@ -64,5 +67,21 @@ public class RouteResult {
 
         /** 补充说明（如 "高铁 G1234", "经济舱"） */
         private String description;
+
+        /** 用户锁定后重算必须保留 */
+        private Boolean locked;
+
+        /** model / user / reused */
+        private String origin;
+
+        public RouteSegment(String mode, String from, String to, Integer cost,
+                            Integer durationMin, String description) {
+            this.mode = mode;
+            this.from = from;
+            this.to = to;
+            this.cost = cost;
+            this.durationMin = durationMin;
+            this.description = description;
+        }
     }
 }

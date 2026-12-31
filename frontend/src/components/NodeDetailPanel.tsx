@@ -1,10 +1,12 @@
 import { X, Brain, Wrench, CheckCircle2 } from 'lucide-react'
-import type { NodeDataPayload, NodeProgressEntry } from '../types'
+import type { NodeDataPayload, NodeProgressEntry, NodeRunState } from '../types'
 
 interface NodeDetailPanelProps {
   nodeId: string
-  nodeData: NodeDataPayload
+  nodeData?: NodeDataPayload
+  nodeRun?: NodeRunState
   progressEntries?: NodeProgressEntry[]
+  evidenceWarnings?: string[]
   onClose: () => void
 }
 
@@ -26,7 +28,14 @@ const NODE_ICONS: Record<string, string> = {
   report: '📋',
 }
 
-export function NodeDetailPanel({ nodeId, nodeData, progressEntries, onClose }: NodeDetailPanelProps) {
+export function NodeDetailPanel({
+  nodeId,
+  nodeData,
+  nodeRun,
+  progressEntries,
+  evidenceWarnings,
+  onClose,
+}: NodeDetailPanelProps) {
   const label = NODE_LABELS[nodeId] || nodeId
   const icon = NODE_ICONS[nodeId] || '⬜'
 
@@ -47,31 +56,64 @@ export function NodeDetailPanel({ nodeId, nodeData, progressEntries, onClose }: 
 
       {/* content */}
       <div className="p-3 text-xs text-charcoal-600 dark:text-charcoal-300 space-y-2">
-        {nodeData.dataType === 'constraints' && (
+        {nodeRun && (
+          <div className="space-y-1 pb-2 border-b border-warm-white-100 dark:border-charcoal-700">
+            <Row
+              label="执行状态"
+              value={
+                nodeRun.status === 'reused' ? '复用产物'
+                  : nodeRun.status === 'rerun' ? '重新计算'
+                    : nodeRun.status === 'blocked' ? '已阻塞'
+                      : nodeRun.status
+              }
+            />
+            {nodeRun.version && <Row label="节点版本" value={`v${nodeRun.version}`} />}
+            {nodeRun.artifactId && (
+              <Row label="产物 ID" value={nodeRun.artifactId.slice(0, 12)} />
+            )}
+            {nodeRun.reusedFrom && (
+              <Row label="复用来源" value={nodeRun.reusedFrom.slice(0, 12)} />
+            )}
+          </div>
+        )}
+        {nodeData?.dataType === 'constraints' && (
           <ConstraintsView data={nodeData.data} />
         )}
-        {nodeData.dataType === 'route' && (
+        {nodeData?.dataType === 'route' && (
           <RouteView data={nodeData.data} />
         )}
-        {nodeData.dataType === 'dayplans' && (
+        {nodeData?.dataType === 'dayplans' && (
           <DayPlansView data={nodeData.data} />
         )}
-        {nodeData.dataType === 'budget' && (
+        {nodeData?.dataType === 'budget' && (
           <BudgetView data={nodeData.data} />
         )}
-        {nodeData.dataType === 'validation' && (
+        {nodeData?.dataType === 'validation' && (
           <ValidationView data={nodeData.data} />
         )}
-        {nodeData.dataType === 'decision' && (
+        {nodeData?.dataType === 'decision' && (
           <DecisionView data={nodeData.data} />
         )}
-        {nodeData.dataType === 'report' && (
+        {nodeData?.dataType === 'report' && (
           <ReportView data={nodeData.data} />
         )}
-        {!['constraints', 'route', 'dayplans', 'budget', 'validation', 'decision', 'report'].includes(nodeData.dataType) && (
+        {nodeData && !['constraints', 'route', 'dayplans', 'budget', 'validation', 'decision', 'report'].includes(nodeData.dataType) && (
           <pre className="text-[10px] text-charcoal-400 whitespace-pre-wrap">
             {JSON.stringify(nodeData.data, null, 2).slice(0, 500)}
           </pre>
+        )}
+
+        {evidenceWarnings && evidenceWarnings.length > 0 && (
+          <div className="pt-2 border-t border-warm-white-100 dark:border-charcoal-700 space-y-1">
+            <div className="text-[10px] font-semibold text-mustard-700 dark:text-mustard-400">
+              证据提醒
+            </div>
+            {evidenceWarnings.slice(0, 3).map((warning) => (
+              <div key={warning} className="text-[10px] text-charcoal-500 dark:text-charcoal-400">
+                {warning}
+              </div>
+            ))}
+          </div>
         )}
 
         {/* 节点实时进度(LLM 思考片段 / 工具调用中间结果) */}

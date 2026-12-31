@@ -136,3 +136,51 @@ class GradersTest(unittest.TestCase):
         result = grade_case(case, trace)
 
         self.assertEqual("PASS", result["verdict"])
+
+    def test_fact_warnings_and_graph_reuse_assertions(self):
+        case = {
+            "id": "graph-regression-001",
+            "mode": "graph",
+            "expect": {
+                "requiresTool": False,
+                "answerNotContains": [],
+                "factWarnings": ["stale", "unverified"],
+                "graph": {
+                    "reusedNodes": ["route"],
+                    "rerunNodes": ["budget", "validation"],
+                },
+            },
+        }
+        trace = trace_for("graph-regression-001")
+        trace["finalAnswer"] = "已完成局部重算"
+        trace["factWarnings"] = ["stale:price:hotel", "unverified:web:search"]
+        trace["graph"] = {
+            "reusedNodes": ["route", "manager"],
+            "rerunNodes": ["budget", "validation", "report"],
+        }
+
+        result = grade_case(case, trace)
+
+        self.assertEqual("PASS", result["verdict"])
+
+    def test_invalid_fact_and_graph_shapes_report_clear_failures(self):
+        case = {
+            "id": "graph-regression-002",
+            "mode": "graph",
+            "expect": {
+                "requiresTool": False,
+                "answerNotContains": [],
+                "factWarnings": ["stale"],
+                "graph": {"reusedNodes": ["route"]},
+            },
+        }
+        trace = trace_for("graph-regression-002")
+        trace["finalAnswer"] = "done"
+        trace["factWarnings"] = "stale"
+        trace["graph"] = []
+
+        result = grade_case(case, trace)
+
+        self.assertEqual("FAIL", result["verdict"])
+        self.assertIn("factWarnings.shape", result["failures"])
+        self.assertIn("graph.shape", result["failures"])

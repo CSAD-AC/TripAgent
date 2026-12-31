@@ -306,6 +306,8 @@ export interface ChatRequest {
   /** 后端权威生成;前端不带表示新会话,带表示续聊(UUID 格式) */
   conversationId?: string
   message: string
+  /** 已有计划 ID（仅 Graph 模式） */
+  planId?: string
   /** 超能模式: true 时 ReAct 迭代轮次无限制(仅 ReAct 路径生效, 默认关闭) */
   superMode?: boolean
 }
@@ -355,6 +357,13 @@ export interface SSEEvent {
     | 'node_error'
     | 'graph_iteration'
     | 'branch_taken'
+    | 'node_reused'
+    | 'artifact_saved'
+    | 'impact_preview'
+    | 'fact_status'
+    | 'evidence_warning'
+    | 'run_forked'
+    | 'plan_version_created'
   content?: string
   toolName?: string
   toolArguments?: string
@@ -392,6 +401,13 @@ export interface SSEEvent {
   from?: string
   /** 目标节点（branch_taken） */
   to?: string
+  /** Graph 运行/计划/事件定位 */
+  runId?: string
+  planId?: string
+  seq?: number
+  artifactId?: string
+  contentHash?: string
+  reused?: boolean
 }
 
 /** 拓扑定义中的节点 */
@@ -400,6 +416,10 @@ export interface TopologyNode {
   label: string
   type: string
   description: string
+  version?: string
+  cacheable?: boolean
+  reads?: string[]
+  writes?: string[]
 }
 
 /** 拓扑定义中的边 */
@@ -457,4 +477,155 @@ export interface GraphTrace {
   maxIterations?: number
   /** 迭代回退原因 */
   iterationReason?: string
+  runId?: string
+  planId?: string
+  lastSeq?: number
+  nodeRuns?: Record<string, NodeRunState>
+  evidenceWarnings?: string[]
+  impact?: GraphImpactPreview
+}
+
+export interface NodeRunState {
+  status: 'running' | 'done' | 'reused' | 'rerun' | 'blocked' | 'error'
+  artifactId?: string
+  contentHash?: string
+  reusedFrom?: string
+  version?: string
+}
+
+export type GraphMutationType =
+  | 'UPDATE_CONSTRAINT'
+  | 'LOCK_ENTITY'
+  | 'UNLOCK_ENTITY'
+  | 'REMOVE_ENTITY'
+  | 'REPLACE_ENTITY'
+  | 'REFRESH_FACT'
+
+export interface GraphMutation {
+  type: GraphMutationType
+  targetEntityId?: string
+  changes: Record<string, unknown>
+  reason?: string
+}
+
+export interface GraphImpactNode {
+  nodeId: string
+  status: 'REUSE' | 'RERUN' | 'BLOCKED'
+  reasons: string[]
+  sourceArtifactId?: string
+  estimatedCalls: number
+}
+
+export interface GraphImpactPreview {
+  previewToken: string
+  baseRunId: string
+  basePlanVersionId?: string
+  graphVersion: string
+  blocked: boolean
+  estimatedCalls: number
+  expiresAt: string
+  nodes: GraphImpactNode[]
+}
+
+export interface GraphRunDetail {
+  runId: string
+  planId: string
+  basePlanVersionId?: string
+  parentRunId?: string
+  conversationId?: string
+  purpose: string
+  status: string
+  graphVersion: string
+  createdAt: string
+  finishedAt?: string
+  nodes: Array<Record<string, unknown>>
+}
+
+export interface GraphDiff {
+  leftRunId: string
+  rightRunId: string
+  equal: boolean
+  constraints: Record<string, unknown>
+  route: Record<string, unknown>
+  itinerary: Record<string, unknown>
+  budget: Record<string, unknown>
+  validation: Record<string, unknown>
+  callStats: Record<string, unknown>
+}
+
+export interface FactRecord {
+  id: string
+  logicalKey: string
+  version: number
+  factKind: string
+  scope: Record<string, unknown>
+  value: unknown
+  sourceType: string
+  sourceRef: string
+  fetchedAt: string
+  validUntil?: string | null
+  validityStatus: 'fresh' | 'stale' | 'conflicting' | 'unavailable'
+  confidence: 'verified' | 'estimated' | 'unknown'
+  supersedesFactId?: string | null
+  createdAt: string
+}
+
+export interface TripActivity {
+  activityId: string
+  name: string
+  type: string
+  durationMin?: number
+  cost?: number
+  note?: string
+  locked: boolean
+  origin: string
+  estimated: boolean
+  tags: string[]
+}
+
+export interface TripDay {
+  dayId: string
+  dayIndex: number
+  date?: string
+  weather?: string
+  dining?: string
+  accommodation?: string
+  activities: TripActivity[]
+}
+
+export interface TripLeg {
+  routeSegmentId: string
+  mode: string
+  from: string
+  to: string
+  cost?: number
+  durationMin?: number
+  description?: string
+  locked: boolean
+  origin: string
+  estimated: boolean
+  tags: string[]
+}
+
+export interface TripConflict {
+  code: string
+  severity: 'error' | 'warning' | 'info'
+  entityId: string
+  message: string
+}
+
+export interface TripGraphProjection {
+  planVersionId: string
+  planId: string
+  createdByRunId?: string
+  versionNo: number
+  status: string
+  constraints: Array<{ field: string; value: unknown; sourceNode: string }>
+  days: TripDay[]
+  legs: TripLeg[]
+  budget: Record<string, unknown>
+  validation: Record<string, unknown>
+  evidence: Array<Record<string, unknown>>
+  conflicts: TripConflict[]
+  summary: Record<string, unknown>
 }
